@@ -374,8 +374,7 @@ public sealed class TwilioWhatsAppTextSender(HttpClient http, IConfiguration con
     {
         AccountSid = configuration.GetValue<string>("Twilio:AccountSid") ?? string.Empty,
         AuthToken = configuration.GetValue<string>("Twilio:AuthToken") ?? string.Empty,
-        WhatsAppFrom = configuration.GetValue<string>("Twilio:WhatsAppFrom") ?? string.Empty,
-        TemplateAccountVerification = configuration.GetValue<string>("Twilio:TemplateAccountVerification") ?? string.Empty
+        WhatsAppFrom = configuration.GetValue<string>("Twilio:WhatsAppFrom") ?? string.Empty
     };
 
     public async Task<NotificationSendResult> SendTextAsync(string to, string body, CancellationToken cancellationToken = default)
@@ -398,27 +397,16 @@ public sealed class TwilioWhatsAppTextSender(HttpClient http, IConfiguration con
             ["To"] = to.StartsWith("whatsapp:", StringComparison.OrdinalIgnoreCase) ? to : $"whatsapp:{to}"
         };
 
-        if (!string.IsNullOrWhiteSpace(_options.TemplateAccountVerification)
-            && TryExtractVerificationCode(body, out var code))
-        {
-            form["ContentSid"] = _options.TemplateAccountVerification;
-            form["ContentVariables"] = JsonSerializer.Serialize(new Dictionary<string, string>
-            {
-                ["1"] = code
-            });
-        }
-        else
-        {
-            form["Body"] = body;
-        }
+        form["Body"] = body;
 
         request.Content = new FormUrlEncodedContent(form);
 
-        var response = await http.SendAsync(request, cancellationToken);
+        using var response = await http.SendAsync(request, cancellationToken);
         var content = await response.Content.ReadAsStringAsync(cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
-            return new NotificationSendResult(false, null, content.Length > 512 ? content[..512] : content);
+            return new NotificationSendResult(false, null, "http_" + (int)response.StatusCode,
+                Retryable: (int)response.StatusCode == 429, DeliveryUnknown: (int)response.StatusCode >= 500);
         }
 
         using var document = JsonDocument.Parse(content);
@@ -426,21 +414,10 @@ public sealed class TwilioWhatsAppTextSender(HttpClient http, IConfiguration con
             ? sidProperty.GetString()
             : null;
 
-        return new NotificationSendResult(true, sid, null);
+        return string.IsNullOrWhiteSpace(sid) ? new NotificationSendResult(false, null, "missing_sid", DeliveryUnknown: true)
+            : new NotificationSendResult(true, sid, null);
     }
 
-    private static bool TryExtractVerificationCode(string body, out string code)
-    {
-        var digits = AccountInputNormalizer.OnlyDigits(body);
-        if (digits.Length >= 6)
-        {
-            code = digits[..6];
-            return true;
-        }
-
-        code = string.Empty;
-        return false;
-    }
 }
 
 public sealed class TwilioWhatsAppMediaSender(HttpClient http, IConfiguration configuration, ILogger<TwilioWhatsAppMediaSender> logger) : IWhatsAppMediaSender
@@ -474,11 +451,12 @@ public sealed class TwilioWhatsAppMediaSender(HttpClient http, IConfiguration co
             ["MediaUrl"] = mediaUrl
         });
 
-        var response = await http.SendAsync(request, cancellationToken);
+        using var response = await http.SendAsync(request, cancellationToken);
         var content = await response.Content.ReadAsStringAsync(cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
-            return new NotificationSendResult(false, null, content.Length > 512 ? content[..512] : content);
+            return new NotificationSendResult(false, null, "http_" + (int)response.StatusCode,
+                Retryable: (int)response.StatusCode == 429, DeliveryUnknown: (int)response.StatusCode >= 500);
         }
 
         using var document = JsonDocument.Parse(content);
@@ -486,7 +464,8 @@ public sealed class TwilioWhatsAppMediaSender(HttpClient http, IConfiguration co
             ? sidProperty.GetString()
             : null;
 
-        return new NotificationSendResult(true, sid, null);
+        return string.IsNullOrWhiteSpace(sid) ? new NotificationSendResult(false, null, "missing_sid", DeliveryUnknown: true)
+            : new NotificationSendResult(true, sid, null);
     }
 }
 

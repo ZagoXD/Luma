@@ -372,12 +372,15 @@ Principais documentos:
 - `specs/proposta-migracao-openai-luma.md`
 - `specs/plano-criptografia-dados-reais-usuarios-luma.md`
 
-## Integração MCP e RAG
+## Tool Calling e RAG
 
-O fluxo novo usa function calling da OpenAI, servidor/cliente MCP oficiais em C#
-e busca híbrida em PostgreSQL com pgvector. Consulte
-[a arquitetura e os procedimentos de operação](specs/arquitetura-mcp-rag.md)
-para ativação, publicação do acervo, limites, testes e rollback.
+O fluxo usa function calling da OpenAI com dispatcher direto e serviços autorizados
+em C#/.NET 10, além de busca híbrida em PostgreSQL com pgvector. O MCP interno foi
+removido; não existe servidor MCP público. Webhooks entram em inbox persistente,
+registros e respostas usam transações curtas/outbox, e imagens têm trabalhos duráveis.
+Consulte [a arquitetura atual](specs/tool-calling-e-mensageria-duravel.md) para
+continuidade entre mensagens, idempotência, retentativas, privacidade e operação.
+Os detalhes do acervo permanecem na [documentação do RAG](specs/arquitetura-mcp-rag.md).
 
 O [inventário do acervo e a importação de PDFs](specs/acervo-rag.md) detalham as
 fontes aprovadas, licenças, conteúdo dos planos, classificações de acesso e

@@ -7,12 +7,131 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
-using ModelContextProtocol.Protocol;
+using Tool = Luma.Api.Services.Assistant.AssistantTool;
 
 namespace Luma.Tests;
 
 public sealed class AssistantFlowTests
 {
+    [Fact]
+    public async Task Changing_subject_drops_old_clarification_without_spending_another_model_turn()
+    {
+        await using var db = CreateDb();
+        var user = await AddUser(db);
+        var model = new ScriptedModel();
+        model.Call("ask_clarification", new { question = "Pode confirmar o que aconteceu?" });
+        await CreateService(db, model).HandleIncomingMessageRichAsync(new("test", user.PhoneNumber, "menstirue hoje", "pending"));
+        Assert.NotEmpty((await db.ConversationCheckpoints.SingleAsync()).PendingJson);
+        await CreateService(db, model).HandleIncomingMessageRichAsync(new("test", user.PhoneNumber, "qual a previsão do tempo hoje?", "new-topic"));
+        Assert.Equal("", (await db.ConversationCheckpoints.SingleAsync()).PendingJson);
+        Assert.Equal(1, model.Requests);
+    }
+
+    [PostgresFact]
+    public async Task A_concurrent_conversation_change_invalidates_the_model_plan_before_writing()
+    {
+        await DurableWorkTests.WithPostgres(async options =>
+        {
+            await using var db = new LumaDbContext(options);
+            var user = await AddUser(db);
+            var model = new ScriptedModel { OnRequest = () =>
+            {
+                using var other = new LumaDbContext(options);
+                var checkpoint = other.ConversationCheckpoints.Single(x => x.UserId == user.Id);
+                checkpoint.Version++; other.SaveChanges();
+            } };
+            model.Call("record_period_start", new { date = "2026-11-10" });
+            var response = await CreateService(db, model).HandleIncomingMessageRichAsync(new("test", user.PhoneNumber, "menstruei hoje", "stale"));
+            Assert.Contains("mudaram", response.Body);
+            Assert.Empty(await db.Cycles.ToListAsync());
+            Assert.Empty(await db.AssistantToolExecutions.ToListAsync());
+        });
+    }
+
+    [PostgresFact]
+    public async Task Durable_inbox_to_tool_to_outbox_survives_recreated_scopes_without_repeating_AI()
+    {
+        await DurableWorkTests.WithPostgres(async options =>
+        {
+            string phone;
+            await using (var setup = new LumaDbContext(options)) { phone = (await AddUser(setup)).PhoneNumber; }
+            var model = new ScriptedModel();
+            model.Call("record_period_start", new { date = "2026-11-10" });
+            var payload = JsonSerializer.Serialize(new IncomingWork(new() { ["From"] = phone, ["Body"] = "menstruei hoje", ["MessageSid"] = "SMroundtrip" }));
+            await using (var receive = new LumaDbContext(options))
+                await new DurableWorkStore(receive, TimeProvider.System).AcceptAsync("inbound", "SMroundtrip", PrivacyRuntime.LookupHash(phone, "user.phone"), payload);
+            await using (var process = new LumaDbContext(options))
+            {
+                var work = await new DurableWorkStore(process, TimeProvider.System).ClaimAsync("inbound");
+                var processor = new DurableMessagingProcessor(process, CreateService(process, model), null!, new(),
+                    new ConfigurationBuilder().Build(), null!, null!);
+                await processor.ProcessIncomingAsync(work!, default);
+                // Simulate a crash after committing records/outbox, before marking the inbox completed.
+            }
+            await using (var retry = new LumaDbContext(options))
+            {
+                var work = await retry.DurableWork.SingleAsync(x => x.Kind == "inbound");
+                await new DurableMessagingProcessor(retry, CreateService(retry, model), null!, new(), new ConfigurationBuilder().Build(), null!, null!)
+                    .ProcessIncomingAsync(work, default);
+                Assert.Equal(1, model.Requests);
+                Assert.Single(await retry.Cycles.ToListAsync());
+                Assert.Single(await retry.DurableWork.Where(x => x.Kind == "outbound").ToListAsync());
+                var send = await new DurableWorkStore(retry, TimeProvider.System).ClaimAsync("outbound");
+                var fake = new CapturingTextSender();
+                await new DurableMessagingProcessor(retry, null!, null!, new(), new ConfigurationBuilder().Build(), fake, null!)
+                    .SendAsync(send!, default);
+                await retry.SaveChangesAsync();
+                Assert.Equal("completed", send!.State);
+                Assert.Equal(1, fake.Sent);
+            }
+        });
+    }
+
+    private sealed class CapturingTextSender : IWhatsAppTextSender
+    {
+        public int Sent { get; private set; }
+        public Task<NotificationSendResult> SendTextAsync(string to, string body, CancellationToken cancellationToken = default)
+        { Sent++; return Task.FromResult(new NotificationSendResult(true, "SMoffline", null)); }
+    }
+
+    [Fact]
+    public async Task Correction_uses_structured_history_and_persisted_clarification_without_duplicate_record()
+    {
+        await using var db = CreateDb();
+        var user = await AddUser(db);
+        var model = new ScriptedModel();
+        model.Call("ask_clarification", new { question = "Você quis dizer que menstruou?" });
+        await CreateService(db, model).HandleIncomingMessageRichAsync(new("test", user.PhoneNumber, "poderia marcar que menstirue hoje?", "first"));
+        Assert.Empty(await db.Cycles.ToListAsync());
+        Assert.Contains("2026-11-10", (await db.ConversationCheckpoints.SingleAsync()).PendingJson);
+        model.Call("record_period_start", new { date = "2026-11-10" });
+        var correction = new IncomingMessage("test", user.PhoneNumber, "menstruei**", "second");
+        var response = await CreateService(db, model).HandleIncomingMessageRichAsync(correction);
+        Assert.Equal(response, await CreateService(db, model).HandleIncomingMessageRichAsync(correction));
+        Assert.Single(await db.Cycles.ToListAsync());
+        using var payload = JsonDocument.Parse(model.LastInput);
+        Assert.Contains(payload.RootElement.EnumerateArray(), x => x.TryGetProperty("role", out var r) && r.GetString() == "assistant");
+        Assert.Equal("", (await db.ConversationCheckpoints.SingleAsync()).PendingJson);
+    }
+
+    [PostgresFact]
+    public async Task Model_calls_have_no_open_database_transaction_and_write_receipt_is_atomic_with_outbox()
+    {
+        await DurableWorkTests.WithPostgres(async options =>
+        {
+            await using var db = new LumaDbContext(options);
+            await DurableWorkStore.EnsureSchemaAsync(db);
+            var user = await AddUser(db);
+            var model = new ScriptedModel { OnRequest = () => Assert.Null(db.Database.CurrentTransaction) };
+            model.Call("record_period_start", new { date = "2026-11-10" });
+            var receipt = Guid.NewGuid().ToString();
+            await CreateService(db, model).HandleIncomingMessageRichAsync(new("twilio", user.PhoneNumber, "menstruei hoje", receipt));
+            Assert.Single(await db.AssistantTurns.Where(x => x.UserId == user.Id).ToListAsync());
+            Assert.Single(await db.AssistantToolExecutions.Where(x => x.UserId == user.Id).ToListAsync());
+            Assert.Single(await db.DurableWork.Where(x => x.Kind == "outbound" && x.Receipt == receipt).ToListAsync());
+        });
+    }
+
     [PostgresFact]
     public async Task Concurrent_webhook_replays_are_serialized_in_postgres()
     {
@@ -383,6 +502,7 @@ public sealed class AssistantFlowTests
         public int Requests { get; private set; }
         public string LastInput { get; private set; } = "";
         public bool FailAfterCall { get; init; }
+        public Action? OnRequest { get; init; }
         public void Call(string name, object arguments) => _calls.Enqueue(JsonSerializer.SerializeToElement(new
         {
             type = "function_call",
@@ -392,6 +512,7 @@ public sealed class AssistantFlowTests
         }));
         public Task<AssistantModelTurn> CompleteAsync(IReadOnlyList<object> input, IReadOnlyList<Tool> tools, bool requireTool, CancellationToken ct)
         {
+            OnRequest?.Invoke();
             Requests++;
             LastInput = JsonSerializer.Serialize(input);
             if (_calls.TryDequeue(out var call)) return Task.FromResult(new AssistantModelTurn(null, [call]));

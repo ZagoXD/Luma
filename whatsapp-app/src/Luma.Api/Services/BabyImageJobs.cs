@@ -1,4 +1,4 @@
-using System.Threading.Channels;
+using System.Text.Json;
 using Luma.Api.Data;
 using Luma.Api.Models;
 using Microsoft.EntityFrameworkCore;
@@ -6,124 +6,106 @@ using Microsoft.EntityFrameworkCore;
 namespace Luma.Api.Services;
 
 public sealed record BabyImageJob(Guid UserId, string PhoneNumber, int Week, DateTimeOffset RequestedAt);
+public interface IBabyImageJobQueue { void Enqueue(BabyImageJob job); }
 
-public interface IBabyImageJobQueue
+public sealed class BabyImageJobQueue(LumaDbContext db, UsageContext usage) : IBabyImageJobQueue
 {
-    void Enqueue(BabyImageJob job);
-}
-
-public sealed class BabyImageJobQueue : IBabyImageJobQueue
-{
-    private readonly Channel<BabyImageJob> _channel = Channel.CreateBounded<BabyImageJob>(new BoundedChannelOptions(16)
-    {
-        SingleReader = true,
-        SingleWriter = false
-    });
-
-    public ChannelReader<BabyImageJob> Reader => _channel.Reader;
-
     public void Enqueue(BabyImageJob job)
     {
-        if (!_channel.Writer.TryWrite(job))
-        {
-            throw new InvalidOperationException("Não foi possível enfileirar a geração de imagem do bebê.");
-        }
+        var receipt = string.IsNullOrEmpty(usage.MessageId) ? Guid.NewGuid().ToString() : usage.MessageId;
+        if (db.DurableWork.Local.Any(x => x.Kind == "image" && x.Receipt == receipt)) return;
+        db.DurableWork.Add(new() { Kind = "image", Receipt = receipt,
+            ConversationKey = PrivacyRuntime.LookupHash(job.PhoneNumber, "user.phone"), Payload = JsonSerializer.Serialize(job) });
+        // Saved by the caller's transaction together with the acknowledgement.
     }
 }
 
-public sealed class BabyImageWorker(
-    BabyImageJobQueue queue,
-    IServiceScopeFactory scopeFactory,
-    IConfiguration configuration,
-    ILogger<BabyImageWorker> logger) : BackgroundService
+public sealed class BabyImageWorker(IServiceScopeFactory scopes, IConfiguration config, ILogger<BabyImageWorker> logger) : BackgroundService
 {
-    private readonly bool _storeMessageBodies = configuration.GetValue("Luma:StoreMessageBodies", false);
-
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        await foreach (var job in queue.Reader.ReadAllAsync(stoppingToken))
+        if (!config.GetValue("Messaging:WorkerEnabled", true)) return;
+        while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
-                await ProcessAsync(job, stoppingToken);
+                using var scope = scopes.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<LumaDbContext>();
+                var queue = scope.ServiceProvider.GetRequiredService<DurableWorkStore>();
+                var work = await queue.ClaimAsync("image", stoppingToken);
+                if (work is null) { await Task.Delay(1000, stoppingToken); continue; }
+                var token = work.LeaseToken;
+                using var activity = MessagingTelemetry.Source.StartActivity("messaging.image");
+                activity?.SetTag("work.id", work.Id.ToString());
+                using var log = logger.BeginScope(new Dictionary<string, object> { ["WorkId"] = work.Id, ["Kind"] = "image" });
+                var timer = System.Diagnostics.Stopwatch.StartNew();
+                try
+                {
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                    timeout.CancelAfter(TimeSpan.FromMinutes(2));
+                    await ProcessAsync(scope.ServiceProvider, db, work, timeout.Token);
+                    work.State = "completed";
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
+                {
+                    logger.LogWarning("Image work failed ({ErrorType})", ex.GetType().Name);
+                    db.ChangeTracker.Clear();
+                    work = await db.DurableWork.SingleOrDefaultAsync(x => x.Id == work.Id, stoppingToken);
+                    if (work is null || work.LeaseToken != token) continue;
+                    // Generation can already have incurred cost. Do not regenerate automatically.
+                    work.State = "unknown";
+                    work.ErrorCode = "generation_uncertain";
+                }
+                if (await db.DurableWork.AsNoTracking().AnyAsync(x => x.Id == work.Id && x.LeaseToken == token, stoppingToken))
+                {
+                    if (work.State == "completed") work.Payload = "";
+                    work.LeaseUntil = null; work.LeaseToken = null;
+                    await db.SaveChangesAsync(stoppingToken);
+                    MessagingTelemetry.Completed.Add(1, new KeyValuePair<string, object?>("kind", "image"), new("state", work.State));
+                    MessagingTelemetry.Duration.Record(timer.Elapsed.TotalMilliseconds, new KeyValuePair<string, object?>("kind", "image"));
+                }
             }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                break;
-            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
-                logger.LogError(ex, "Baby image background job failed for user {UserId}.", job.UserId);
+                logger.LogWarning("Image worker unavailable ({ErrorType})", ex.GetType().Name);
+                await Task.Delay(5000, stoppingToken);
             }
         }
     }
 
-    private async Task ProcessAsync(BabyImageJob job, CancellationToken cancellationToken)
+    public static async Task ProcessAsync(IServiceProvider services, LumaDbContext db, DurableWork work, CancellationToken ct)
     {
-        var development = BabyDevelopmentKnowledgeBase.GetByWeek(job.Week);
-        if (development is null)
-        {
-            logger.LogInformation("Baby image job skipped because week {Week} is outside the supported range.", job.Week);
-            return;
-        }
-
-        using var scope = scopeFactory.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<LumaDbContext>();
-        var imageService = scope.ServiceProvider.GetRequiredService<IBabyImageService>();
-        var sender = scope.ServiceProvider.GetRequiredService<IWhatsAppMediaSender>();
-
-        var user = await db.Users
-            .AsNoTracking()
-            .FirstOrDefaultAsync(item => item.Id == job.UserId, cancellationToken);
-        if (user is null)
-        {
-            logger.LogInformation("Baby image job skipped because user {UserId} no longer exists.", job.UserId);
-            return;
-        }
-        var phoneHash = PrivacyRuntime.LookupHash(job.PhoneNumber, "account.phone");
-        async Task<bool> HasAccess() => await db.AccountSubscriptions.AsNoTracking().AnyAsync(s => s.PhoneHash == phoneHash
-            && s.PlanCode == "essencial" && s.CurrentPeriodEndsAt > DateTimeOffset.UtcNow
-            && (s.Status == SubscriptionStatuses.Active || s.Status == SubscriptionStatuses.Canceled), cancellationToken);
+        var job = JsonSerializer.Deserialize<BabyImageJob>(work.Payload)!;
+        var user = await db.Users.AsNoTracking().SingleOrDefaultAsync(x => x.Id == job.UserId, ct);
+        var info = BabyDevelopmentKnowledgeBase.GetByWeek(job.Week);
+        if (user is null || info is null || user.PhoneHash != work.ConversationKey) return;
+        var hash = PrivacyRuntime.LookupHash(job.PhoneNumber, "account.phone");
+        async Task<bool> HasAccess() => await db.AccountSubscriptions.AsNoTracking().AnyAsync(x => x.PhoneHash == hash
+            && x.PlanCode == "essencial" && x.CurrentPeriodEndsAt > DateTimeOffset.UtcNow
+            && (x.Status == SubscriptionStatuses.Active || x.Status == SubscriptionStatuses.Canceled), ct)
+            && await db.AccountUsers.AsNoTracking().AnyAsync(x => x.PhoneHash == hash && x.DeletionRequestedAt == null, ct)
+            && await db.Users.AsNoTracking().AnyAsync(x => x.Id == job.UserId && x.PhoneHash == work.ConversationKey
+                && x.ConsentAcceptedAt != null && x.OnboardingStep == OnboardingSteps.Completed && x.IsAdultConfirmed != false, ct);
         if (!await HasAccess()) return;
-
-        var account = await db.AccountUsers.AsNoTracking().SingleOrDefaultAsync(x => x.PhoneHash == phoneHash && x.DeletionRequestedAt == null, cancellationToken);
-        if (account is null) return;
-        var usageContext = scope.ServiceProvider.GetRequiredService<UsageContext>();
-        usageContext.AccountId = account.Id;
-        usageContext.Plan = "essencial";
-
-        var result = await imageService.GenerateAsync(development, job.UserId, cancellationToken);
-        if (result.PublicUrl is null)
+        var account = await db.AccountUsers.AsNoTracking().SingleAsync(x => x.PhoneHash == hash, ct);
+        var usage = services.GetRequiredService<UsageContext>();
+        usage.OperationId = work.Id;
+        usage.AccountId = account.Id; usage.Plan = "essencial"; usage.MessageId = work.Receipt;
+        var result = await services.GetRequiredService<IBabyImageService>().GenerateAsync(info, job.UserId, ct);
+        if (!await HasAccess() || !await db.Users.AsNoTracking().AnyAsync(x => x.Id == job.UserId, ct))
         {
-            logger.LogWarning("Baby image was not generated for user {UserId}: {Message}", job.UserId, result.Message);
+            await services.GetRequiredService<IUserImageDeletion>().DeleteAsync(job.UserId, ct);
             return;
         }
-        if (!await HasAccess() || !await db.Users.AsNoTracking().AnyAsync(u => u.Id == job.UserId, cancellationToken))
-        {
-            await scope.ServiceProvider.GetRequiredService<IUserImageDeletion>().DeleteAsync(job.UserId, cancellationToken);
-            return;
-        }
-
-        var name = string.IsNullOrWhiteSpace(user.DisplayName) ? null : user.DisplayName;
-        var body = name is null
-            ? $"Aqui está a imagem educativa de {development.Week} semanas que eu prometi te enviar. Ela é uma comparação aproximada e não substitui ultrassom, pré-natal ou orientação médica."
-            : $"{name}, aqui está a imagem educativa de {development.Week} semanas que eu prometi te enviar. Ela é uma comparação aproximada e não substitui ultrassom, pré-natal ou orientação médica.";
-
-        var sendResult = await sender.SendMediaAsync(job.PhoneNumber, body, result.PublicUrl, cancellationToken);
-        if (!sendResult.Success)
-        {
-            logger.LogWarning("Baby image generated but WhatsApp media send failed for user {UserId}: {Error}", job.UserId, sendResult.ErrorMessage);
-            return;
-        }
-
-        db.Messages.Add(new ConversationMessage
-        {
-            UserId = job.UserId,
-            Direction = "outbound",
-            Provider = "twilio",
-            ProviderMessageId = sendResult.ProviderMessageId,
-            Body = _storeMessageBodies ? body : null
-        });
-        await db.SaveChangesAsync(cancellationToken);
+        var body = result.PublicUrl is null
+            ? "Não consegui concluir a imagem agora. Não vou repetir a geração automaticamente. Seus registros continuam disponíveis; você pode consultar a estimativa de desenvolvimento por texto."
+            : $"Preparei sua imagem educativa de {info.Week} semanas. É uma comparação aproximada e não substitui ultrassom, pré-natal ou orientação médica.";
+        if (result.PublicUrl is null) work.ErrorCode = "generation_not_completed";
+        var receipt = "image:" + work.Receipt;
+        if (!await db.DurableWork.AnyAsync(x => x.Kind == "outbound" && x.Receipt == receipt, ct))
+            db.DurableWork.Add(new() { Kind = "outbound", Receipt = receipt, ConversationKey = work.ConversationKey,
+                Payload = JsonSerializer.Serialize(new OutgoingWork(job.PhoneNumber, body, result.PublicUrl, account.Id, RequiresConsent: true)) });
+        await db.SaveChangesAsync(ct);
     }
 }

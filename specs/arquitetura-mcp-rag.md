@@ -1,47 +1,30 @@
-# Luma com MCP e RAG
+# Luma: ferramentas e RAG
 
 ## Estado da implementação
 
-Fluxo integrado em C# e .NET 8. A branch `feat/mcp-and-rag` mantém o núcleo de
-regras existente e adiciona uma orquestração com function calling, cliente e servidor
-MCP oficiais e recuperação híbrida em PostgreSQL com pgvector.
+A arquitetura atual usa C#/.NET 10, function calling e dispatcher direto.
+O transporte MCP interno foi removido em 28/11/2026. Este arquivo conserva os
+procedimentos do RAG; consulte [tool calling e mensageria durável](tool-calling-e-mensageria-duravel.md)
+para inbox/outbox, autorização, transações, continuidade e recuperação.
 
 ## Caminho de uma mensagem
 
-1. O webhook valida assinatura Twilio, conta e destinatário.
-2. O backend verifica assinatura da Luma e normaliza o telefone.
-3. Uma transação com advisory lock por usuária serializa o processamento. O recibo
-   por provedor e MessageSid evita repetir a operação em uma reentrega.
-4. O contexto inclui data no fuso da Luma, cadastro, preferências, gravidez,
-   intenção pendente e os quatro turnos recentes dos últimos sete dias.
-5. O cliente MCP inicializa uma sessão e descobre ferramentas com `tools/list`.
-6. A OpenAI recebe os schemas dessas ferramentas. Seus `function_call` são
-   encaminhados a `tools/call`; o resultado real volta como `function_call_output`.
-7. O backend autoriza cada operação, executa as regras C# e devolve o estado atualizado.
-8. A IA redige a resposta; guardrails e mensagens de operações assíncronas permanecem
-   autoritativos. Quando o modelo falha depois da operação, retorna-se o resultado
-   disponível da ferramenta.
+1. O webhook valida origem, conta e destinatário e persiste uma inbox antes do ACK.
+2. O worker processa cada conversa em ordem, sem bloquear outras conversas.
+3. Contexto autorizado e histórico limitado são enviados ao modelo.
+4. Function calls passam por schemas, limites e dispatcher C# vinculado à usuária.
+5. Os serviços autorizam a operação. Escritas, recibos e resposta pendente usam
+   uma transação curta; não há transação aberta durante chamadas à LLM.
+6. O resultado real volta como function_call_output quando precisa de elaboração.
+   Registros e outras respostas fixas não exigem outra chamada ao modelo.
+7. A outbox envia a resposta pelo WhatsApp. Falhas de entrega incertas não são
+   repetidas automaticamente.
 
-## Transporte e autorização MCP
-
-Usa ModelContextProtocol 2.4.0, JSON-RPC entre `StreamClientTransport` e
-`StreamServerTransport`, com pipes privados dentro da API. É protocolo MCP real,
-com inicialização, descoberta e invocação. Não existe endpoint MCP público.
-
-Cada servidor é criado para uma única conversa já identificada pelo webhook.
-Seu callback captura a usuária autorizada; os schemas não aceitam `user_id`,
-telefone ou credenciais. Todas as ferramentas validam argumentos no servidor.
-Esta entrega escolhe transporte privado para aproveitar o backend atual sem criar
-um novo serviço HTTP. Um cliente MCP externo exigiria outro transporte e autenticação
-própria antes de receber acesso aos dados.
-
-As ferramentas cobrem cadastro e intenções pendentes, perfil e preferências, ciclo,
-fluxo, sintomas, humor, relação sexual, calendário, gravidez, DPP, desenvolvimento,
-imagens educativas, notificações e busca de conhecimento.
-
-Há no máximo uma escrita por mensagem, cinco chamadas de ferramenta e três turnos
-do modelo. Uma etapa de cadastro pode capturar vários campos explicitamente informados.
-Esses limites evitam loops e controlam custos. Uma nova mensagem pode continuar a conversa.
+As ferramentas continuam cobrindo cadastro, preferências, ciclo, sintomas,
+calendário, gravidez, desenvolvimento, imagens, notificações e conhecimento.
+O padrão permite cinco chamadas de ferramenta, três turnos do modelo e até
+três registros compatíveis por mensagem, com validação e rollback do lote.
+Não existe endpoint MCP público nem dependência do SDK MCP em runtime.
 
 ## Conhecimento e publicação
 
@@ -87,7 +70,7 @@ volta a selecionar a versão do arquivo instalado.
 ## Estado e privacidade
 
 Datas e cálculos pessoais continuam em tabelas do produto. O RAG contém somente
-conhecimento geral. A IA consulta dados pessoais por ferramentas da sessão.
+conhecimento geral. A IA consulta dados pessoais por ferramentas vinculadas à identidade autorizada.
 Não há treinamento com dados de usuárias.
 
 `assistant_turns` guarda os recibos e a memória curta. Request e Reply usam
@@ -96,9 +79,9 @@ o texto de entrada não é persistido nessa memória. Dados fora da etapa só s�
 guardados como intenção após consentimento e exigem confirmação ao concluir
 o cadastro. A data original fica explícita, mesmo se a confirmação ocorrer depois.
 
-A memória contextual usa sete dias e quatro turnos; registros de turnos com mais
-de 30 dias são removidos quando a usuária volta a conversar. Não é um expurgo
-global agendado. Os registros clínicos estruturados não são apagados por essa rotina.
+A memória contextual usa sete dias e quatro turnos. Registros de turnos e execuções
+de ferramentas com mais de 30 dias são removidos pela manutenção periódica global.
+Os registros clínicos estruturados não são apagados por essa rotina.
 
 Logs registram ferramentas, sucesso, versão do índice e tokens, sem conteúdo da conversa.
 As chamadas novas à OpenAI usam `store=false`.
@@ -129,14 +112,13 @@ Faça backup antes de atualizar uma instalação existente.
 Desligar `LUMA_ASSISTANT_ENABLED` retoma o caminho legado para rollback operacional.
 Os serviços novos não chamam o seletor legado de intenções.
 
-Sandbox e produção compartilham banco, Redis, índice e assinaturas. As instâncias
-MCP e os emissores de WhatsApp são separados por processo. Use conta de teste para
-testes que alteram registros. Apenas a instância principal pode executar o worker
-de lembretes, conforme sua configuração.
+Dev e produção possuem bancos, Redis, índices e configurações separados, conforme
+o deploy atual. Use contas de teste em dev para alterações de registros. O worker
+de lembretes permanece habilitado somente em produção, conforme sua configuração.
 
-O limite de dez segundos da orquestração evita manter o webhook esperando
-indefinidamente. O texto final pode voltar ao resultado autoritativo em timeout;
-geração de imagem continua assíncrona no mecanismo existente.
+O limite de dez segundos da orquestração contém o processamento pelo worker;
+o webhook confirma a inbox antes disso. O texto final pode voltar ao resultado
+autoritativo em timeout; geração de imagem usa trabalho persistente separado.
 
 ## Validação e revisão
 

@@ -8,6 +8,20 @@ namespace Luma.Tests;
 public sealed class UsageLedgerTests
 {
     [Fact]
+    public async Task A_reserved_message_can_resume_only_before_a_model_call_was_started()
+    {
+        var ledger = new UsageLedger(db, Options.Create(new UsageOptions()), TimeProvider.System);
+        var account = Guid.NewGuid();
+        var operation = Guid.NewGuid();
+        await ledger.ReserveAudioAsync(account, "essencial", "audio-recovery", 30);
+        Assert.True(await ledger.CanResumeBeforeModelAsync(account, "audio-recovery", operation));
+        Assert.False(await ledger.CanResumeBeforeModelAsync(Guid.NewGuid(), "audio-recovery", operation));
+        await ledger.StartCallAsync(new() { AccountId = account, OperationId = operation }, "openai", "synthetic-model", 0, default);
+        Assert.False(await ledger.CanResumeBeforeModelAsync(account, "audio-recovery", operation));
+        Assert.Equal(1, (await ledger.SnapshotAsync(account, "essencial", default)).DailyUsed);
+    }
+
+    [Fact]
     public async Task Onboarding_and_normal_AI_share_the_monthly_budget()
     {
         var service = new UsageLedger(db, Options.Create(new UsageOptions { BasicMonthlyMessages = 1 }), TimeProvider.System);

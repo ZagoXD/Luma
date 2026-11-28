@@ -4,7 +4,7 @@ using Luma.Api.Services;
 using Luma.Api.Services.Assistant;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
-using ModelContextProtocol.Protocol;
+using Tool = Luma.Api.Services.Assistant.AssistantTool;
 
 namespace Luma.Tests;
 

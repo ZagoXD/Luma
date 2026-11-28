@@ -34,6 +34,9 @@ public sealed class NotificationProcessorTests
     [Theory]
     [InlineData("2026-05-11T02:30:00Z", "America/Sao_Paulo", 23, 30, "2026-05-10")]
     [InlineData("2026-05-10T10:30:00Z", "Pacific/Kiritimati", 0, 30, "2026-05-11")]
+    [InlineData("2026-05-11T03:30:00Z", "America/Manaus", 23, 30, "2026-05-10")]
+    [InlineData("2026-05-11T04:30:00Z", "America/Rio_Branco", 23, 30, "2026-05-10")]
+    [InlineData("2026-05-11T01:30:00Z", "America/Noronha", 23, 30, "2026-05-10")]
     public async Task Reminders_and_deduplication_use_the_users_local_date(string utc, string zone, int hour, int minute, string date)
     {
         await using var db = CreateDbContext();
@@ -48,6 +51,23 @@ public sealed class NotificationProcessorTests
         await CreateProcessor(db, sender, now).RunDueNotificationsAsync();
         Assert.Equal(NotificationTypes.PeriodExpectedTomorrow, Assert.Single(sender.Messages).TemplateKey);
         Assert.Equal(day, Assert.Single(db.NotificationDeliveries).ScheduledForDate);
+    }
+
+    [Fact]
+    public async Task Repeated_local_hour_during_DST_fallback_does_not_send_the_daily_reminder_twice()
+    {
+        await using var db = CreateDbContext();
+        var firstOccurrence = DateTimeOffset.Parse("2026-11-01T05:30:00Z");
+        var user = await AddDailyCheckinAsync(db, firstOccurrence);
+        var preference = await db.NotificationPreferences.SingleAsync(x => x.UserId == user.Id);
+        preference.TimeZone = "America/New_York";
+        preference.SymptomCheckinTime = new TimeOnly(1, 30);
+        await db.SaveChangesAsync();
+        var sender = new CapturingNotificationSender();
+        await CreateProcessor(db, sender, firstOccurrence).RunDueNotificationsAsync();
+        await CreateProcessor(db, sender, firstOccurrence.AddHours(1)).RunDueNotificationsAsync();
+        Assert.Single(sender.Messages);
+        Assert.Single(await db.NotificationDeliveries.ToListAsync());
     }
 
     [Fact]

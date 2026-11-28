@@ -35,6 +35,9 @@ public sealed class LumaDbContext(DbContextOptions<LumaDbContext> options) : DbC
     public DbSet<UsageCall> UsageCalls => Set<UsageCall>();
     public DbSet<FiscalDocument> FiscalDocuments => Set<FiscalDocument>();
     public DbSet<StructuredRecordSession> StructuredRecordSessions => Set<StructuredRecordSession>();
+    public DbSet<DurableWork> DurableWork => Set<DurableWork>();
+    public DbSet<ConversationCheckpoint> ConversationCheckpoints => Set<ConversationCheckpoint>();
+    public DbSet<AssistantToolExecution> AssistantToolExecutions => Set<AssistantToolExecution>();
 
     public override int SaveChanges()
     {
@@ -50,6 +53,27 @@ public sealed class LumaDbContext(DbContextOptions<LumaDbContext> options) : DbC
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        modelBuilder.Entity<DurableWork>(e => {
+            e.ToTable("durable_work"); e.HasKey(x => x.Id);
+            e.Property(x => x.Position).ValueGeneratedOnAdd();
+            e.HasIndex(x => new { x.Kind, x.Receipt }).IsUnique();
+            e.HasIndex(x => new { x.Kind, x.State, x.AvailableAt });
+            e.HasIndex(x => new { x.ConversationKey, x.CreatedAt });
+            e.Property(x => x.Payload).HasConversion(ProtectedString("work.payload"));
+            e.Property(x => x.LeaseToken).IsConcurrencyToken();
+        });
+        modelBuilder.Entity<ConversationCheckpoint>(e => {
+            e.ToTable("conversation_checkpoints"); e.HasKey(x => x.UserId);
+            e.Property(x => x.Version).IsConcurrencyToken();
+            e.Property(x => x.PendingJson).HasConversion(ProtectedString("conversation.pending"));
+            e.HasOne<LumaUser>().WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
+        });
+        modelBuilder.Entity<AssistantToolExecution>(e => {
+            e.ToTable("assistant_tool_executions"); e.HasKey(x => x.Id);
+            e.HasIndex(x => new { x.UserId, x.Receipt, x.Sequence }).IsUnique();
+            e.Property(x => x.OutcomeJson).HasConversion(ProtectedString("tool.outcome"));
+            e.HasOne<LumaUser>().WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
+        });
         modelBuilder.Entity<UsageBucket>(e=>{e.ToTable("usage_buckets");e.HasKey(x=>x.Key);e.HasIndex(x=>x.AccountId);});
         modelBuilder.Entity<UsageReceipt>(e=>{e.ToTable("usage_receipts");e.HasKey(x=>x.Id);e.HasIndex(x=>new{x.AccountId,x.CreatedAt});});
         modelBuilder.Entity<UsageCall>(e=>{e.ToTable("usage_calls");e.HasKey(x=>x.Id);e.Property(x=>x.EstimatedUsd).HasPrecision(18,8);e.Property(x=>x.ReferenceCostUsd).HasPrecision(18,8);e.HasIndex(x=>new{x.AccountId,x.CreatedAt});});

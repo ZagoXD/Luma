@@ -60,6 +60,10 @@ builder.Services.Configure<RagOptions>(builder.Configuration.GetSection("Rag"));
 builder.Services.AddHttpClient<IAssistantModel, OpenAiAssistantModel>(http => http.Timeout = TimeSpan.FromSeconds(40));
 builder.Services.AddHttpClient<IEmbeddingClient, OpenAiEmbeddingClient>(http => http.Timeout = TimeSpan.FromSeconds(20));
 builder.Services.AddScoped<AssistantOrchestrator>();
+builder.Services.AddScoped<DurableWorkStore>();
+builder.Services.AddScoped<DurableMessagingProcessor>();
+builder.Services.AddScoped<MessagingMaintenance>();
+builder.Services.AddHostedService<DurableMessagingWorker>();
 builder.Services.AddScoped<KnowledgeStore>();
 builder.Services.AddOptions<UsageOptions>().Bind(builder.Configuration.GetSection("Usage"))
     .Validate(x => x.BasicDailyMessages > 0 && x.EssentialDailyMessages >= x.BasicDailyMessages
@@ -119,8 +123,7 @@ if (PhoneVerificationPolicy.UseDevelopmentClient(builder.Configuration))
     builder.Services.AddSingleton<ITwilioVerifyClient, DevelopmentVerifyClient>();
 else
     builder.Services.AddHttpClient<ITwilioVerifyClient, TwilioVerifyClient>();
-builder.Services.AddSingleton<BabyImageJobQueue>();
-builder.Services.AddSingleton<IBabyImageJobQueue>(provider => provider.GetRequiredService<BabyImageJobQueue>());
+builder.Services.AddScoped<IBabyImageJobQueue, BabyImageJobQueue>();
 builder.Services.AddScoped<AccountPhoneVerificationService>();
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddScoped<IAccountRequestLimiter, AccountRequestLimiter>();
@@ -155,6 +158,7 @@ using (var scope = app.Services.CreateScope())
     await using var startupLock = await DatabaseStartupLock.AcquireAsync(db);
     await db.Database.EnsureCreatedAsync();
     await EnsureRuntimeSchemaAsync(db);
+    await DurableWorkStore.EnsureSchemaAsync(db);
     await db.Database.ExecuteSqlRawAsync("""
         CREATE TABLE IF NOT EXISTS assistant_turns (
             "Id" uuid PRIMARY KEY, "UserId" uuid NOT NULL REFERENCES users("Id") ON DELETE CASCADE,
@@ -612,14 +616,9 @@ app.MapPost("/webhooks/twilio/notifications/status/{deliveryId:guid}", async (
 
 app.MapPost("/webhooks/twilio/whatsapp", async (
     HttpRequest request,
-    ConversationService conversations,
+    DurableWorkStore work,
     ConversationScopeDetector scopeDetector,
-    MessageIngressGuard ingressGuard,
-    IWhatsAppAudioTranscriptionService audioTranscription,
-    IWhatsAppTypingIndicatorSender typingIndicators,
     IAccountRequestLimiter requestLimiter,
-    UsageLedger usage,
-    UsageContext usageContext,
     LumaDbContext db,
     IConfiguration configuration) =>
 {
@@ -671,69 +670,26 @@ app.MapPost("/webhooks/twilio/whatsapp", async (
         return TwilioXmlReply("Oi, eu sou a Luma. Por privacidade, eu só consigo conversar em atendimentos individuais. Se quiser continuar, me chame no privado.");
     }
 
-    var normalizedFrom = PhoneNumber.Normalize(from);
-    var decision = await ingressGuard.BeginAsync("twilio", normalizedFrom, string.IsNullOrWhiteSpace(messageSid) ? null : messageSid);
-    if (!decision.AllowProcessing)
-    {
-        return string.IsNullOrWhiteSpace(decision.Reply)
-            ? TwilioEmptyReply()
-            : TwilioXmlReply(decision.Reply);
-    }
-
-    await using var lease = decision.Lease;
     var contentKind = IncomingContentPolicy.Classify(form);
     if (contentKind is IncomingContentKind.Unsupported or IncomingContentKind.UnsupportedWithCaption)
         return TwilioXmlReply(contentKind == IncomingContentKind.Unsupported ? IncomingContentPolicy.UnsupportedReply : IncomingContentPolicy.CaptionReply);
     if (contentKind == IncomingContentKind.Empty) return TwilioEmptyReply();
-    _ = typingIndicators.TrySendAsync(messageSid, CancellationToken.None);
-
-    if (string.IsNullOrWhiteSpace(body))
-    {
-        if (WhatsAppAudioTranscriptionService.HasAudioMedia(form))
-        {
-            if (!await HasActiveSubscriptionAccessAsync(db, normalizedFrom))
-            {
-                return TwilioXmlReply("Olá! Para conversar com a Luma pelo WhatsApp, é preciso ter um plano ativo vinculado a este número. Acesse sua conta no site, escolha um plano e depois me chame por aqui novamente.");
-            }
-
-            if (!await HasEssentialFeatureAccessAsync(db, normalizedFrom))
-            {
-                return TwilioXmlReply(await BuildFeatureUpgradeReplyAsync(db, configuration, normalizedFrom, "mensagens por áudio"));
-            }
-            var phoneHash = PrivacyRuntime.LookupHash(normalizedFrom, "account.phone");
-            var account = await db.AccountUsers.AsNoTracking().SingleOrDefaultAsync(x => x.PhoneHash == phoneHash && x.DeletionRequestedAt == null);
-            if (account is null) return TwilioEmptyReply();
-            usageContext.AccountId = account.Id;
-            usageContext.Plan = "essencial";
-            usageContext.MessageId = messageSid;
-        }
-
-        var audio = await audioTranscription.TryTranscribeAsync(form, request.HttpContext.RequestAborted);
-        if (audio.Attempted && audio.Success && !string.IsNullOrWhiteSpace(audio.Text))
-        {
-            body = audio.Text;
-        }
-        else if (audio.Attempted)
-        {
-            if (audio.ErrorMessage == "audio_busy") return TwilioXmlReply("Estou processando outros áudios agora. Tente novamente em instantes ou escreva sua mensagem.");
-            if (audio.ErrorMessage == "monthly_limit") return TwilioXmlReply("Sua cota mensal de IA terminou. Ela renova no primeiro dia do próximo mês, à meia-noite de São Paulo. Envie *registrar* para continuar seus registros sem IA ou *meu uso* para consultar os limites.");
-            return TwilioXmlReply(audio.ErrorMessage is "audio_limit" or "daily_limit"
-                ? "Este áudio excede seus limites de uso: até 60 segundos por áudio e 10 minutos por mês, além da cota diária de IA. Você pode escrever ou enviar *registrar* para usar o menu sem IA."
-                : "Eu recebi seu áudio, mas não consegui entender com segurança agora. Pode tentar mandar de novo ou escrever a mensagem em texto?");
-        }
-        else if (int.TryParse(form["NumMedia"].ToString(), out var mediaCount) && mediaCount > 0)
-        {
-            return TwilioXmlReply("Recebi seu arquivo. Por enquanto, consigo interpretar mensagens de texto e áudios curtos pelo WhatsApp.");
-        }
-    }
-
-    var reply = await conversations.HandleIncomingMessageRichAsync(new IncomingMessage(
-        Provider: "twilio",
-        From: normalizedFrom,
-        Body: body,
-        ProviderMessageId: string.IsNullOrWhiteSpace(messageSid) ? null : messageSid));
-
-    return TwilioXmlReply(reply.Body, reply.MediaUrl);
+    var normalizedFrom = PhoneNumber.Normalize(from);
+    var key = PrivacyRuntime.LookupHash(normalizedFrom, "user.phone");
+    if (await db.DurableWork.AnyAsync(x => x.Kind == "inbound" && x.Receipt == messageSid))
+        return TwilioEmptyReply();
+    var max = Math.Clamp(configuration.GetValue("Messaging:MaxPendingPerConversation", 20), 1, 100);
+    if (await db.DurableWork.CountAsync(x => x.Kind == "inbound" && x.ConversationKey == key
+        && (x.State == "pending" || x.State == "running")) >= max)
+        return TwilioXmlReply("Estou processando suas mensagens anteriores. Aguarde um pouco antes de enviar mais.");
+    if (!await requestLimiter.AllowAsync("message-ingress", normalizedFrom, 5, TimeSpan.FromSeconds(30), request.HttpContext.RequestAborted))
+        return TwilioEmptyReply();
+    var fields = new[] { "From", "Body", "MessageSid", "NumMedia", "MediaUrl0", "MediaContentType0" }
+        .ToDictionary(name => name, name => form[name].ToString());
+    var accountHash = PrivacyRuntime.LookupHash(normalizedFrom, "account.phone");
+    var owner = await db.AccountUsers.Where(x => x.PhoneHash == accountHash).Select(x => (Guid?)x.Id).SingleOrDefaultAsync();
+    await work.AcceptAsync("inbound", messageSid, key, JsonSerializer.Serialize(new IncomingWork(fields, AccountId: owner)), request.HttpContext.RequestAborted);
+    return TwilioEmptyReply();
 })
 .WithName("TwilioWhatsAppWebhook");
 
@@ -834,43 +790,6 @@ static IResult TwilioEmptyReply()
     return Results.Text(twiml.ToString(SaveOptions.DisableFormatting), "application/xml", Encoding.UTF8);
 }
 
-static async Task<bool> HasEssentialFeatureAccessAsync(LumaDbContext db, string phone)
-{
-    var now = DateTimeOffset.UtcNow;
-    var phoneHash = PrivacyRuntime.LookupHash(phone, "account.phone");
-    return await db.AccountSubscriptions.AnyAsync(subscription =>
-        subscription.PhoneHash == phoneHash
-        && subscription.PlanCode == "essencial"
-        && subscription.CurrentPeriodEndsAt >= now
-        && (subscription.Status == LumaSubscriptionStatuses.Active || subscription.Status == LumaSubscriptionStatuses.Canceled));
-}
-
-static async Task<bool> HasActiveSubscriptionAccessAsync(LumaDbContext db, string phone)
-{
-    var now = DateTimeOffset.UtcNow;
-    var phoneHash = PrivacyRuntime.LookupHash(phone, "account.phone");
-    return await db.AccountSubscriptions.AnyAsync(subscription =>
-        subscription.PhoneHash == phoneHash
-        && subscription.CurrentPeriodEndsAt >= now
-        && (subscription.Status == LumaSubscriptionStatuses.Active || subscription.Status == LumaSubscriptionStatuses.Canceled));
-}
-
-static async Task<string> BuildFeatureUpgradeReplyAsync(LumaDbContext db, IConfiguration configuration, string phone, string feature)
-{
-    var account = await db.AccountUsers
-        .AsNoTracking()
-        .FirstOrDefaultAsync(item => item.PhoneHash == PrivacyRuntime.LookupHash(phone, "account.phone"));
-
-    var lumaUser = await db.Users
-        .AsNoTracking()
-        .FirstOrDefaultAsync(user => user.PhoneHash == PrivacyRuntime.LookupHash(phone, "user.phone"));
-
-    var baseUrl = (configuration.GetValue<string>("Luma:WebBaseUrl") ?? "http://localhost:3000").TrimEnd('/');
-    var profilePath = account is null ? "/perfil" : $"/perfil/{account.Id}";
-    var prefix = string.IsNullOrWhiteSpace(lumaUser?.DisplayName) ? string.Empty : $"{lumaUser.DisplayName}, ";
-
-    return $"{prefix}seu plano atual não oferece {feature}. Você pode atualizar para o Essencial quando quiser no seu painel: {baseUrl}{profilePath}";
-}
 
 static async Task EnsureRuntimeSchemaAsync(LumaDbContext db)
 {

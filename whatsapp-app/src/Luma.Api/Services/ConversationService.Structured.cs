@@ -18,6 +18,16 @@ public sealed partial class ConversationService
     private const string RecordMenu = "Seus registros continuam disponíveis sem usar a cota de IA. Escolha:\n1. Início da menstruação\n2. Fim da menstruação\n3. Fluxo\n4. Sintoma\n5. Relação sexual\n6. Humor\n7. Corrigir início da última menstruação\n8. Notificações (Essencial)\nResponda com o número. Para sair, envie cancelar.";
     private const string NotificationMenu = "Notificações: 1. Consultar  2. Previsão menstrual  3. Pílula  4. Check-in  5. Desativar todas  6. Fuso horário. Para sair, envie cancelar.";
 
+    private async Task<bool> HasStructuredRequestAsync(LumaUser user, string text)
+    {
+        var value = MessageText.Normalize(text).Trim();
+        return value is "meu uso" or "meus limites" or "planos" or "precos" or "precos da luma" or "quais sao os planos da luma"
+            or "minha conta" or "suporte" or "privacidade" or "meu calendario" or "notificacoes" or "meus lembretes"
+            || user.OnboardingStep == OnboardingSteps.Completed && user.ConsentAcceptedAt is not null
+            && (value is "registrar" or "menu" or "registros"
+                || await db.StructuredRecordSessions.AnyAsync(x => x.UserId == user.Id && x.ExpiresAt > dateProvider.UtcNow));
+    }
+
     private async Task<string?> TryStructuredRecordAsync(LumaUser user, string text)
     {
         var normalized = MessageText.Normalize(text).Trim();

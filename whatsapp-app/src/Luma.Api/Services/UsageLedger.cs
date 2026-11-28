@@ -42,6 +42,7 @@ public sealed class UsageReceipt
 public sealed class UsageCall
 {
     public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid? OperationId { get; set; }
     public Guid AccountId { get; set; }
     public string Provider { get; set; } = "";
     public string Model { get; set; } = "";
@@ -61,6 +62,7 @@ public sealed record UsageSnapshot(int DailyLimit, long DailyUsed, int MonthlyAu
 
 public sealed class UsageContext
 {
+    public Guid? OperationId { get; set; }
     public Guid? AccountId { get; set; }
     public string Plan { get; set; } = "basico";
     public string MessageId { get; set; } = "";
@@ -132,6 +134,15 @@ public sealed class UsageLedger(DbContextOptions<LumaDbContext> options, IOption
     private static string ReceiptId(Guid account, string kind, string message)
         => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{account:N}:{kind}:{message}")));
 
+    public async Task<bool> CanResumeBeforeModelAsync(Guid account, string message, Guid operation, CancellationToken ct = default)
+    {
+        await using var db = new LumaDbContext(options);
+        var aiReceipt = ReceiptId(account, "ai", message);
+        var onboardingReceipt = ReceiptId(account, "onboarding", message);
+        return await db.UsageReceipts.AnyAsync(x => x.AccountId == account && (x.Id == aiReceipt || x.Id == onboardingReceipt), ct)
+            && !await db.UsageCalls.AnyAsync(x => x.AccountId == account && x.OperationId == operation && x.Provider == "openai", ct);
+    }
+
     private static string LimitMessage(string kind) => kind switch
     {
         "ai" or "onboarding" => "Você chegou ao limite de conversas com IA de hoje. Seus registros continuam disponíveis: envie *registrar* para usar o menu sem IA. As conversas são liberadas novamente amanhã.",
@@ -144,7 +155,7 @@ public sealed class UsageLedger(DbContextOptions<LumaDbContext> options, IOption
     {
         if (context?.AccountId is not Guid account) return null;
         await using var db = new LumaDbContext(options);
-        var row = new UsageCall { AccountId = account, Provider = provider, Model = model, EstimatedUsd = estimate, CreatedAt = clock.GetUtcNow() };
+        var row = new UsageCall { AccountId = account, OperationId = context.OperationId, Provider = provider, Model = model, EstimatedUsd = estimate, CreatedAt = clock.GetUtcNow() };
         db.UsageCalls.Add(row);
         await db.SaveChangesAsync(ct);
         return row.Id;
