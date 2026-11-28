@@ -117,20 +117,19 @@ public sealed class AssistantFlowTests
     [PostgresFact]
     public async Task Model_calls_have_no_open_database_transaction_and_write_receipt_is_atomic_with_outbox()
     {
-        await using var db = new LumaDbContext(new DbContextOptionsBuilder<LumaDbContext>()
-            .UseNpgsql(Environment.GetEnvironmentVariable("LUMA_INTEGRATION_DATABASE")).Options);
-        await db.Database.EnsureCreatedAsync();
-        await DurableWorkStore.EnsureSchemaAsync(db);
-        var user = new LumaUser { PhoneNumber = "+55169" + Random.Shared.Next(10000000, 99999999),
-            OnboardingStep = OnboardingSteps.Completed, ConsentAcceptedAt = DateTimeOffset.UtcNow, Preference = new() };
-        db.Users.Add(user); await db.SaveChangesAsync();
-        var model = new ScriptedModel { OnRequest = () => Assert.Null(db.Database.CurrentTransaction) };
-        model.Call("record_period_start", new { date = "2026-11-10" });
-        var receipt = Guid.NewGuid().ToString();
-        await CreateService(db, model).HandleIncomingMessageRichAsync(new("twilio", user.PhoneNumber, "menstruei hoje", receipt));
-        Assert.Single(await db.AssistantTurns.Where(x => x.UserId == user.Id).ToListAsync());
-        Assert.Single(await db.AssistantToolExecutions.Where(x => x.UserId == user.Id).ToListAsync());
-        Assert.Single(await db.DurableWork.Where(x => x.Kind == "outbound" && x.Receipt == receipt).ToListAsync());
+        await DurableWorkTests.WithPostgres(async options =>
+        {
+            await using var db = new LumaDbContext(options);
+            await DurableWorkStore.EnsureSchemaAsync(db);
+            var user = await AddUser(db);
+            var model = new ScriptedModel { OnRequest = () => Assert.Null(db.Database.CurrentTransaction) };
+            model.Call("record_period_start", new { date = "2026-11-10" });
+            var receipt = Guid.NewGuid().ToString();
+            await CreateService(db, model).HandleIncomingMessageRichAsync(new("twilio", user.PhoneNumber, "menstruei hoje", receipt));
+            Assert.Single(await db.AssistantTurns.Where(x => x.UserId == user.Id).ToListAsync());
+            Assert.Single(await db.AssistantToolExecutions.Where(x => x.UserId == user.Id).ToListAsync());
+            Assert.Single(await db.DurableWork.Where(x => x.Kind == "outbound" && x.Receipt == receipt).ToListAsync());
+        });
     }
 
     [PostgresFact]
