@@ -23,6 +23,9 @@ Mensagens aceitas recebem TwiML vazio após persistência; a resposta conversaci
 pelas verificações de plano/cota antes de transcrição. O texto transcrito é
 persistido no trabalho antes de prosseguir. Uma transcrição iniciada cujo resultado
 se perdeu não é repetida automaticamente: orienta-se enviar texto.
+Uma reserva de cota pode ser retomada pelo mesmo trabalho antes de iniciar a
+chamada ao modelo. Se já existe recibo de início dessa chamada, não se repete a
+interpretação paga automaticamente. O custo e a cota não são duplicados na retomada.
 
 ## Contratos e autorização
 

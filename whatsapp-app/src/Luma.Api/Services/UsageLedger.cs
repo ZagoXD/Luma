@@ -134,6 +134,15 @@ public sealed class UsageLedger(DbContextOptions<LumaDbContext> options, IOption
     private static string ReceiptId(Guid account, string kind, string message)
         => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{account:N}:{kind}:{message}")));
 
+    public async Task<bool> CanResumeBeforeModelAsync(Guid account, string message, Guid operation, CancellationToken ct = default)
+    {
+        await using var db = new LumaDbContext(options);
+        var aiReceipt = ReceiptId(account, "ai", message);
+        var onboardingReceipt = ReceiptId(account, "onboarding", message);
+        return await db.UsageReceipts.AnyAsync(x => x.AccountId == account && (x.Id == aiReceipt || x.Id == onboardingReceipt), ct)
+            && !await db.UsageCalls.AnyAsync(x => x.AccountId == account && x.OperationId == operation && x.Provider == "openai", ct);
+    }
+
     private static string LimitMessage(string kind) => kind switch
     {
         "ai" or "onboarding" => "Você chegou ao limite de conversas com IA de hoje. Seus registros continuam disponíveis: envie *registrar* para usar o menu sem IA. As conversas são liberadas novamente amanhã.",

@@ -74,7 +74,9 @@ public sealed partial class ConversationService
                 var admission = await usage.ReserveAsync(accountId, usageContext.Plan, messageId,
                     user.OnboardingStep == OnboardingSteps.Completed ? "ai" : "onboarding", 1);
                 if (!admission.Allowed) return new(admission.Message!);
-                if (admission.Duplicate) return new("Essa mensagem já foi recebida. Confira seu histórico ou envie registrar para continuar sem repetir uma chamada à IA.");
+                if (admission.Duplicate && (usageContext.OperationId is not Guid operation
+                    || !await usage.CanResumeBeforeModelAsync(accountId, messageId, operation)))
+                    return new("Não consegui retomar a interpretação dessa mensagem com segurança. Confira seu histórico ou envie registrar para continuar sem repetir uma chamada à IA.");
                 usageContext.Admitted = true;
             }
             var cutoff = DateTimeOffset.UtcNow.AddDays(-7);
