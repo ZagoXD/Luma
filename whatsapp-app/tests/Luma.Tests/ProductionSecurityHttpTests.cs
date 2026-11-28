@@ -17,6 +17,31 @@ namespace Luma.Tests;
 public sealed class ProductionSecurityHttpTests
 {
     [PostgresFact]
+    public async Task Signed_text_webhook_acknowledges_persisted_inbox_without_calling_a_paid_provider()
+    {
+        await WithHost(async (host, client) =>
+        {
+            var fields = new Dictionary<string, string> { ["AccountSid"] = "ACoffline", ["To"] = "whatsapp:+14155238886",
+                ["From"] = "whatsapp:+5511999990001", ["Body"] = "menstruei hoje", ["MessageSid"] = "SM" + Guid.NewGuid().ToString("N") };
+            async Task<HttpResponseMessage> Send()
+            {
+                var signed = "https://offline.test/webhooks/twilio/whatsapp" + string.Concat(fields.OrderBy(x => x.Key, StringComparer.Ordinal).Select(x => x.Key + x.Value));
+                using var request = new HttpRequestMessage(HttpMethod.Post, "/webhooks/twilio/whatsapp") { Content = new FormUrlEncodedContent(fields) };
+                request.Headers.Add("X-Twilio-Signature", Convert.ToBase64String(System.Security.Cryptography.HMACSHA1.HashData(
+                    System.Text.Encoding.UTF8.GetBytes("offline-token"), System.Text.Encoding.UTF8.GetBytes(signed))));
+                return await client.SendAsync(request);
+            }
+            Assert.Equal(HttpStatusCode.OK, (await Send()).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await Send()).StatusCode);
+            using var scope = host.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<LumaDbContext>();
+            Assert.Single(await db.DurableWork.ToListAsync());
+            Assert.Empty(await db.AssistantTurns.ToListAsync());
+            Assert.Empty(await db.UsageCalls.ToListAsync());
+        });
+    }
+
+    [PostgresFact]
     public async Task Signed_unsupported_media_and_group_webhooks_never_enter_the_conversation_or_call_paid_APIs()
     {
         await WithHost(async (host, client) =>
@@ -320,6 +345,7 @@ public sealed class ProductionSecurityHttpTests
             builder.UseEnvironment("Testing").UseSetting("ConnectionStrings:DefaultConnection", database)
                 .UseSetting("Luma:JwtSigningKey", new string('s', 64)).UseSetting("Privacy:EncryptionEnabled", "false")
                 .UseSetting("Rag:Enabled", "false").UseSetting("Notifications:WorkerEnabled", "false")
+                .UseSetting("Messaging:WorkerEnabled", "false")
                 .UseSetting("Billing:ReconciliationEnabled", "false").UseSetting("Twilio:VerifyDevelopmentMode", "false");
             builder.UseSetting("Twilio:WebhookUrl", "https://offline.test/webhooks/twilio/whatsapp")
                 .UseSetting("Twilio:AuthToken", "offline-token").UseSetting("Twilio:AccountSid", "ACoffline")

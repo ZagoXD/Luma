@@ -1,7 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using ModelContextProtocol.Protocol;
+using Tool = Luma.Api.Services.Assistant.AssistantTool;
 
 namespace Luma.Api.Services.Assistant;
 

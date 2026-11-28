@@ -43,15 +43,28 @@ public sealed partial class ConversationService
         }
         _mediaUrlForCurrentReply = null;
         await BindUsageAsync(phone, messageId);
+        var checkpoint = await db.ConversationCheckpoints.SingleOrDefaultAsync(x => x.UserId == user.Id);
+        if (checkpoint is null) { checkpoint = new() { UserId = user.Id }; db.ConversationCheckpoints.Add(checkpoint); await db.SaveChangesAsync(); }
+        var expectedVersion = checkpoint.Version;
+        var pendingBefore = checkpoint.PendingJson;
+        // Release the initial lock before calling any model or embedding provider.
+        if (transaction is not null) { await transaction.CommitAsync(); await transaction.DisposeAsync(); }
+        await using var commit = new ConversationCommit(db, user, expectedVersion);
         if (usage is not null && _requireActiveSubscription && usageContext?.AccountId is null)
             return new("Não consegui validar a conta vinculada a este número. Acesse seu perfil ou fale com o suporte.");
         AssistantReply reply;
         if (newUser)
+        {
+            if (!await commit.BeginAsync()) return new("Seu cadastro mudou. Pode enviar a mensagem novamente?");
             reply = new(InitialConsentMessage(), null);
+        }
         else if (user.OnboardingStep == OnboardingSteps.UnderageBlocked)
             reply = new("Por segurança, a Luma não pode continuar esse cadastro para menores de 18 anos.", null);
-        else if (await TryStructuredRecordAsync(user, incoming.Body) is { } structured)
-            reply = new(structured, null);
+        else if (await HasStructuredRequestAsync(user, incoming.Body))
+        {
+            if (!await commit.BeginAsync()) return new("Seu cadastro mudou. Tente novamente.");
+            reply = new(await TryStructuredRecordAsync(user, incoming.Body) ?? "Envie registrar para abrir o menu.", null);
+        }
         else if (ConversationTopicPolicy.IsClearlyExternal(incoming.Body))
             reply = new(ConversationTopicPolicy.Reply, null);
         else
@@ -68,11 +81,32 @@ public sealed partial class ConversationService
             var history = user.ConsentAcceptedAt is null ? [] : await db.AssistantTurns
                 .Where(turn => turn.UserId == user.Id && turn.CreatedAt >= cutoff)
                 .OrderByDescending(turn => turn.CreatedAt).Take(4).ToListAsync();
-            var memory = string.Join("\n", history.AsEnumerable().Reverse().Select(turn => "Usuária: " + turn.Request[..Math.Min(turn.Request.Length, 600)] + "\nLuma: " + turn.Reply[..Math.Min(turn.Reply.Length, 600)]));
-            reply = await assistant!.RespondAsync(new(incoming.Body, await AssistantContextAsync(user), Today(), memory),
+            var continuation = string.IsNullOrEmpty(checkpoint.PendingJson) ? null : JsonSerializer.Deserialize<ConversationContinuation>(checkpoint.PendingJson);
+            if (continuation is not null && !continuation.CanContinue(incoming.Body, dateProvider.UtcNow)) continuation = null;
+            var sequence = 0;
+            reply = await assistant!.RespondAsync(new(incoming.Body, await AssistantContextAsync(user), Today(), "",
+                history.AsEnumerable().Reverse().Select(x => new ConversationHistoryItem(x.Request, x.Reply, x.CreatedAt)).ToArray(), continuation),
                 async (name, arguments, ct) =>
                 {
                     ct.ThrowIfCancellationRequested();
+                    var mutates = AssistantToolDispatcher.IsWrite(name);
+                    if (mutates)
+                    {
+                        if (!await commit.BeginAsync(ct)) return new(false, "Seus dados mudaram enquanto eu interpretava. Confira o histórico e tente novamente.", true);
+                        if (_requireActiveSubscription && !await HasActiveSubscriptionAsync(phone))
+                            return new(false, "Seu acesso mudou. Confira sua assinatura no painel.", true);
+                        var replay = await db.AssistantTurns.AsNoTracking().SingleOrDefaultAsync(x => x.Provider == incoming.Provider && x.MessageId == messageId, ct);
+                        if (replay is not null) return new(true, replay.Reply, true, replay.MediaUrl);
+                    }
+                    if (name == "ask_clarification")
+                    {
+                        checkpoint.PendingJson = user.ConsentAcceptedAt is null ? "" : JsonSerializer.Serialize(new ConversationContinuation(continuation?.MessageId ?? messageId, continuation?.Request ?? incoming.Body,
+                            arguments.GetProperty("question").GetString()!, continuation?.ReferenceDate ?? Today(), dateProvider.UtcNow.AddHours(24)));
+                        checkpoint.PendingExpiresAt = user.ConsentAcceptedAt is null ? null : dateProvider.UtcNow.AddHours(24);
+                        db.AssistantToolExecutions.Add(new() { UserId = user.Id, Receipt = incoming.Provider + ":" + messageId,
+                            Sequence = ++sequence, Name = name, OutcomeJson = JsonSerializer.Serialize(new { success = true, clarification = true }) });
+                        return new(true, arguments.GetProperty("question").GetString()!, true);
+                    }
                     var result = await ExecuteBoundToolAsync(user, incoming.Body, name, arguments, ct);
                     if (result.Success && name == "record_period_start" && user.PendingAction == PendingActions.AwaitingFlowIntensity)
                     {
@@ -81,7 +115,13 @@ public sealed partial class ConversationService
                         flowSession.State = "record_flow_update|" + arguments.GetProperty("date").GetString();
                         flowSession.ExpiresAt = dateProvider.UtcNow.AddHours(24);
                     }
-                    await db.SaveChangesAsync();
+                    db.AssistantToolExecutions.Add(new() { UserId = user.Id, Receipt = incoming.Provider + ":" + messageId,
+                        Sequence = ++sequence, Name = name, OutcomeJson = JsonSerializer.Serialize(result) });
+                    if (mutates)
+                    {
+                        if (result.Success) { checkpoint.PendingJson = ""; checkpoint.PendingExpiresAt = null; }
+                        await db.SaveChangesAsync(ct);
+                    }
                     var authoritativeWrite = name.StartsWith("record_", StringComparison.Ordinal)
                         || name.StartsWith("update_", StringComparison.Ordinal) || name.StartsWith("complete_", StringComparison.Ordinal)
                         || name.StartsWith("disable_", StringComparison.Ordinal) || name is "start_pregnancy_mode" or "confirm_pending_intent" or "generate_baby_size_image";
@@ -89,10 +129,15 @@ public sealed partial class ConversationService
                 });
             if (reply.RollbackWrites)
             {
-                if (transaction is not null) await transaction.RollbackAsync();
                 db.ChangeTracker.Clear();
                 return new("Não concluí os registros desta mensagem. " + reply.Body);
             }
+        }
+        if (!await commit.BeginAsync())
+        {
+            db.ChangeTracker.Clear();
+            var replay = await db.AssistantTurns.AsNoTracking().SingleOrDefaultAsync(x => x.Provider == incoming.Provider && x.MessageId == messageId);
+            return replay is null ? new("Seus dados mudaram enquanto eu respondia. Confira seu histórico e tente novamente.") : new(replay.Reply, replay.MediaUrl);
         }
         db.AssistantTurns.Add(new AssistantTurnRecord
         {
@@ -101,10 +146,18 @@ public sealed partial class ConversationService
             Reply = reply.Body, MediaUrl = reply.MediaUrl
         });
         user.UpdatedAt = DateTimeOffset.UtcNow;
+        if (checkpoint.PendingJson == pendingBefore && !string.IsNullOrEmpty(pendingBefore))
+        {
+            var pending = JsonSerializer.Deserialize<ConversationContinuation>(pendingBefore);
+            if (pending is null || !pending.CanContinue(incoming.Body, dateProvider.UtcNow))
+            { checkpoint.PendingJson = ""; checkpoint.PendingExpiresAt = null; }
+        }
         var expired = await db.AssistantTurns.Where(turn => turn.UserId == user.Id && turn.CreatedAt < DateTimeOffset.UtcNow.AddDays(-30)).ToListAsync();
         db.AssistantTurns.RemoveRange(expired);
-        await db.SaveChangesAsync();
-        if (transaction is not null) await transaction.CommitAsync();
+        if (incoming.Provider == "twilio" && !await db.DurableWork.AnyAsync(x => x.Kind == "outbound" && x.Receipt == messageId))
+            db.DurableWork.Add(new() { Kind = "outbound", Receipt = messageId, ConversationKey = hash,
+                Payload = JsonSerializer.Serialize(new OutgoingWork(phone, reply.Body, reply.MediaUrl, usageContext?.AccountId)) });
+        await commit.CommitAsync();
         return new(reply.Body, reply.MediaUrl);
     }
 

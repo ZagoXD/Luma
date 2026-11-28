@@ -1,5 +1,5 @@
 using System.Text.Json;
-using ModelContextProtocol.Protocol;
+using Tool = Luma.Api.Services.Assistant.AssistantTool;
 
 namespace Luma.Api.Services.Assistant;
 

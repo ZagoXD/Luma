@@ -39,6 +39,9 @@ public sealed class AccountDeletionService(LumaDbContext db, BillingService bill
         var users = await db.Users.Where(u => u.PhoneHash == phoneHash).ToListAsync(ct);
         if (images is not null) foreach (var user in users) await images.DeleteAsync(user.Id, ct);
         var ids = users.Select(u => u.Id).ToArray();
+        db.RemoveRange(await db.DurableWork.Where(x => x.ConversationKey == phoneHash).ToListAsync(ct));
+        db.RemoveRange(await db.ConversationCheckpoints.Where(x => ids.Contains(x.UserId)).ToListAsync(ct));
+        db.RemoveRange(await db.AssistantToolExecutions.Where(x => ids.Contains(x.UserId)).ToListAsync(ct));
         var blockedHash = PrivacyRuntime.LookupHash(account.PhoneNumber, "blocked_conversation.from");
         var whatsappHash = PrivacyRuntime.LookupHash("whatsapp:" + account.PhoneNumber, "blocked_conversation.from");
         db.RemoveRange(await db.BlockedConversations.Where(x => x.FromHash == blockedHash || x.FromHash == whatsappHash).ToListAsync(ct));

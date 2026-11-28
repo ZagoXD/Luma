@@ -42,6 +42,7 @@ public sealed class UsageReceipt
 public sealed class UsageCall
 {
     public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid? OperationId { get; set; }
     public Guid AccountId { get; set; }
     public string Provider { get; set; } = "";
     public string Model { get; set; } = "";
@@ -61,6 +62,7 @@ public sealed record UsageSnapshot(int DailyLimit, long DailyUsed, int MonthlyAu
 
 public sealed class UsageContext
 {
+    public Guid? OperationId { get; set; }
     public Guid? AccountId { get; set; }
     public string Plan { get; set; } = "basico";
     public string MessageId { get; set; } = "";
@@ -144,7 +146,7 @@ public sealed class UsageLedger(DbContextOptions<LumaDbContext> options, IOption
     {
         if (context?.AccountId is not Guid account) return null;
         await using var db = new LumaDbContext(options);
-        var row = new UsageCall { AccountId = account, Provider = provider, Model = model, EstimatedUsd = estimate, CreatedAt = clock.GetUtcNow() };
+        var row = new UsageCall { AccountId = account, OperationId = context.OperationId, Provider = provider, Model = model, EstimatedUsd = estimate, CreatedAt = clock.GetUtcNow() };
         db.UsageCalls.Add(row);
         await db.SaveChangesAsync(ct);
         return row.Id;
