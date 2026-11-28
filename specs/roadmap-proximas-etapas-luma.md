@@ -12,7 +12,7 @@ Status resumido:
 - Etapa 1.1: concluída.
 - Etapa 2: concluída.
 - Etapa 3: concluída.
-- Etapa 4: integrada com MCP oficial, function calling e RAG híbrido com pgvector; detalhes em [arquitetura-mcp-rag.md](arquitetura-mcp-rag.md).
+- Etapa 4: function calling direto e RAG híbrido com pgvector; o MCP interno foi substituído. Veja [arquitetura atual](tool-calling-e-mensageria-duravel.md).
 - Etapa 5: implementada como primeira versão SaaS.
 - Etapa 5.1: concluída.
 - Etapa 6: parcialmente concluída.
@@ -79,13 +79,13 @@ Inclui:
 
 ## Etapa 4 - Luma Inteligente com IA, RAG e Tools
 
-Status: implementação integrada com MCP e RAG vetorial, em revisão na branch `feat/mcp-and-rag`.
+Status: RAG vetorial integrado; transporte MCP interno substituído por dispatcher direto e mensageria durável em 28/11/2026.
 
 Inclui:
 
 - OpenAI como motor de IA.
 - Ollama removido.
-- Cliente e servidor MCP oficiais em transporte privado, com descoberta e invocação reais.
+- Dispatcher direto com schemas, ferramentas autorizadas, inbox/outbox e trabalhos persistentes.
 - Backend autoritativo.
 - Resposta final humanizada pela IA.
 - RAG com embeddings, pgvector, full-text português, fontes e publicação transacional versionada.
