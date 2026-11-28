@@ -107,15 +107,21 @@ public sealed class DurableWorkTests
         await using var connection = new NpgsqlConnection(Environment.GetEnvironmentVariable("LUMA_INTEGRATION_DATABASE"));
         await connection.OpenAsync();
         await using (var create = new NpgsqlCommand($"CREATE SCHEMA {schema}", connection)) await create.ExecuteNonQueryAsync();
+        var builder = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("LUMA_INTEGRATION_DATABASE")) { SearchPath = schema };
         try
         {
-            var builder = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("LUMA_INTEGRATION_DATABASE")) { SearchPath = schema };
             var options = new DbContextOptionsBuilder<LumaDbContext>().UseNpgsql(builder.ConnectionString).Options;
             await using (var setup = new LumaDbContext(options)) await setup.Database.ExecuteSqlRawAsync(setup.Database.GenerateCreateScript());
             await run(options);
         }
         finally
         {
+            // Each schema creates a different connection pool; release it before the next isolated scenario.
+            await using (var pool = new NpgsqlConnection(builder.ConnectionString))
+            {
+                await pool.OpenAsync();
+                NpgsqlConnection.ClearPool(pool);
+            }
             await using var drop = new NpgsqlCommand($"DROP SCHEMA {schema} CASCADE", connection);
             await drop.ExecuteNonQueryAsync();
         }

@@ -62,6 +62,7 @@ builder.Services.AddHttpClient<IEmbeddingClient, OpenAiEmbeddingClient>(http => 
 builder.Services.AddScoped<AssistantOrchestrator>();
 builder.Services.AddScoped<DurableWorkStore>();
 builder.Services.AddScoped<DurableMessagingProcessor>();
+builder.Services.AddScoped<MessagingMaintenance>();
 builder.Services.AddHostedService<DurableMessagingWorker>();
 builder.Services.AddScoped<KnowledgeStore>();
 builder.Services.AddOptions<UsageOptions>().Bind(builder.Configuration.GetSection("Usage"))

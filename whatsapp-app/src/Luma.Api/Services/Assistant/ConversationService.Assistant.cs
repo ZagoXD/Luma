@@ -91,6 +91,8 @@ public sealed partial class ConversationService
                 async (name, arguments, ct) =>
                 {
                     ct.ThrowIfCancellationRequested();
+                    if (await ValidateCurrentConversationAccessAsync(user, ct) is { } denied)
+                        return new(false, denied, true);
                     var mutates = AssistantToolDispatcher.IsWrite(name);
                     if (mutates)
                     {
@@ -129,6 +131,11 @@ public sealed partial class ConversationService
                         || name.StartsWith("disable_", StringComparison.Ordinal) || name is "start_pregnancy_mode" or "confirm_pending_intent" or "generate_baby_size_image";
                     return result with { State = await AssistantContextAsync(user), Fixed = result.Fixed || authoritativeWrite };
                 });
+            if (await ValidateCurrentConversationAccessAsync(user, default) is { } accessChanged)
+            {
+                db.ChangeTracker.Clear();
+                return new(accessChanged);
+            }
             if (reply.RollbackWrites)
             {
                 db.ChangeTracker.Clear();
@@ -144,7 +151,7 @@ public sealed partial class ConversationService
         db.AssistantTurns.Add(new AssistantTurnRecord
         {
             UserId = user.Id, Provider = incoming.Provider, MessageId = messageId,
-            Request = user.ConsentAcceptedAt is null ? "" : incoming.Body,
+            Request = user.ConsentAcceptedAt is null || user.OnboardingStep == OnboardingSteps.UnderageBlocked ? "" : incoming.Body,
             Reply = reply.Body, MediaUrl = reply.MediaUrl
         });
         user.UpdatedAt = DateTimeOffset.UtcNow;
@@ -158,7 +165,8 @@ public sealed partial class ConversationService
         db.AssistantTurns.RemoveRange(expired);
         if (incoming.Provider == "twilio" && !await db.DurableWork.AnyAsync(x => x.Kind == "outbound" && x.Receipt == messageId))
             db.DurableWork.Add(new() { Kind = "outbound", Receipt = messageId, ConversationKey = hash,
-                Payload = JsonSerializer.Serialize(new OutgoingWork(phone, reply.Body, reply.MediaUrl, usageContext?.AccountId)) });
+                Payload = JsonSerializer.Serialize(new OutgoingWork(phone, reply.Body, reply.MediaUrl, usageContext?.AccountId,
+                    RequiresConsent: user.ConsentAcceptedAt is not null && user.OnboardingStep == OnboardingSteps.Completed && user.IsAdultConfirmed != false)) });
         await commit.CommitAsync();
         return new(reply.Body, reply.MediaUrl);
     }
@@ -202,6 +210,23 @@ public sealed partial class ConversationService
             pending_intent = pending is null ? null : new { pending.Intent, pending.Date },
             next_question = user.OnboardingStep == OnboardingSteps.Completed ? null : NextOnboardingPrompt(user, null)
         }, new JsonSerializerOptions { ReferenceHandler = System.Text.Json.Serialization.ReferenceHandler.IgnoreCycles });
+    }
+
+    private async Task<string?> ValidateCurrentConversationAccessAsync(LumaUser expected, CancellationToken ct)
+    {
+        var current = await db.Users.AsNoTracking().SingleOrDefaultAsync(x => x.Id == expected.Id, ct);
+        if (current is null || current.PhoneHash != expected.PhoneHash)
+            return "Sua conta mudou. Confira seu perfil antes de continuar.";
+        // PostgreSQL timestamps retain microseconds, while an in-memory .NET stamp can have 100 ns ticks.
+        if (current.ConsentAcceptedAt?.UtcTicks / 10 != expected.ConsentAcceptedAt?.UtcTicks / 10 || current.OnboardingStep != expected.OnboardingStep
+            || current.IsAdultConfirmed != expected.IsAdultConfirmed)
+            return "Sua autorização ou seu cadastro mudou. Precisamos confirmar seu consentimento antes de continuar.";
+        var accountHash = PrivacyRuntime.LookupHash(expected.PhoneNumber, "account.phone");
+        if (await db.AccountUsers.AsNoTracking().AnyAsync(x => x.PhoneHash == accountHash && x.DeletionRequestedAt != null, ct))
+            return "A exclusão da sua conta foi solicitada. Não vou continuar esta operação.";
+        if (_requireActiveSubscription && !await HasActiveSubscriptionAsync(expected.PhoneNumber))
+            return "Seu acesso mudou. Confira sua assinatura no painel.";
+        return null;
     }
 
     private async Task<ToolOutcome> ExecuteBoundToolAsync(LumaUser user, string message, string name, JsonElement arguments, CancellationToken ct)

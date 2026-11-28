@@ -17,7 +17,8 @@ public sealed class DurableImageTests
     {
         await using var db = new LumaDbContext(new DbContextOptionsBuilder<LumaDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         const string phone = "+5511999991111";
-        var user = new LumaUser { PhoneNumber = phone };
+        var user = new LumaUser { PhoneNumber = phone, ConsentAcceptedAt = DateTimeOffset.UtcNow,
+            OnboardingStep = OnboardingSteps.Completed, IsAdultConfirmed = true };
         var account = new AccountUser { PhoneNumber = phone, Email = "image@example.invalid", Cpf = "52998224725" };
         db.AddRange(user, account);
         db.AccountSubscriptions.Add(new() { AccountUserId = account.Id, PhoneNumber = phone, PlanCode = eligible ? "essencial" : "basico",

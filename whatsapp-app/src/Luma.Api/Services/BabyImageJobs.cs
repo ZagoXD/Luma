@@ -84,7 +84,9 @@ public sealed class BabyImageWorker(IServiceScopeFactory scopes, IConfiguration 
         async Task<bool> HasAccess() => await db.AccountSubscriptions.AsNoTracking().AnyAsync(x => x.PhoneHash == hash
             && x.PlanCode == "essencial" && x.CurrentPeriodEndsAt > DateTimeOffset.UtcNow
             && (x.Status == SubscriptionStatuses.Active || x.Status == SubscriptionStatuses.Canceled), ct)
-            && await db.AccountUsers.AsNoTracking().AnyAsync(x => x.PhoneHash == hash && x.DeletionRequestedAt == null, ct);
+            && await db.AccountUsers.AsNoTracking().AnyAsync(x => x.PhoneHash == hash && x.DeletionRequestedAt == null, ct)
+            && await db.Users.AsNoTracking().AnyAsync(x => x.Id == job.UserId && x.PhoneHash == work.ConversationKey
+                && x.ConsentAcceptedAt != null && x.OnboardingStep == OnboardingSteps.Completed && x.IsAdultConfirmed != false, ct);
         if (!await HasAccess()) return;
         var account = await db.AccountUsers.AsNoTracking().SingleAsync(x => x.PhoneHash == hash, ct);
         var usage = services.GetRequiredService<UsageContext>();
@@ -103,7 +105,7 @@ public sealed class BabyImageWorker(IServiceScopeFactory scopes, IConfiguration 
         var receipt = "image:" + work.Receipt;
         if (!await db.DurableWork.AnyAsync(x => x.Kind == "outbound" && x.Receipt == receipt, ct))
             db.DurableWork.Add(new() { Kind = "outbound", Receipt = receipt, ConversationKey = work.ConversationKey,
-                Payload = JsonSerializer.Serialize(new OutgoingWork(job.PhoneNumber, body, result.PublicUrl, account.Id)) });
+                Payload = JsonSerializer.Serialize(new OutgoingWork(job.PhoneNumber, body, result.PublicUrl, account.Id, RequiresConsent: true)) });
         await db.SaveChangesAsync(ct);
     }
 }

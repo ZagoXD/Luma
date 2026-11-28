@@ -8,8 +8,8 @@ using Microsoft.Extensions.Primitives;
 
 namespace Luma.Api.Services;
 
-public sealed record IncomingWork(Dictionary<string, string> Fields, string? Transcript = null, Guid? AccountId = null);
-public sealed record OutgoingWork(string Phone, string Body, string? MediaUrl = null, Guid? AccountId = null);
+public sealed record IncomingWork(Dictionary<string, string> Fields, string? Transcript = null, Guid? AccountId = null, bool AudioStarted = false);
+public sealed record OutgoingWork(string Phone, string Body, string? MediaUrl = null, Guid? AccountId = null, bool RequiresConsent = false);
 
 public static class MessagingTelemetry
 {
@@ -55,12 +55,13 @@ public sealed class DurableMessagingProcessor(LumaDbContext db, ConversationServ
             usageContext.Plan = "essencial";
             usageContext.MessageId = work.Receipt;
             // Persist the phase before paying for transcription: a crash is not a license to pay twice.
-            if (work.ErrorCode == "transcription_started")
+            if (payload.AudioStarted || work.ErrorCode == "transcription_started")
             {
                 await QueueReplyAsync(work, phone, new("Não consegui concluir aquele áudio com segurança. Pode enviar sua mensagem por escrito?"), ct);
                 return;
             }
             work.ErrorCode = "transcription_started";
+            work.Payload = JsonSerializer.Serialize(payload with { AudioStarted = true });
             await db.SaveChangesAsync(ct);
             var transcription = await audio.TryTranscribeAsync(form, ct);
             if (!transcription.Success || string.IsNullOrWhiteSpace(transcription.Text))
@@ -103,6 +104,10 @@ public sealed class DurableMessagingProcessor(LumaDbContext db, ConversationServ
         { work.State = "failed"; work.ErrorCode = "identity_changed"; return; }
         if (await db.AccountUsers.AnyAsync(x => x.PhoneHash == hash && x.DeletionRequestedAt != null, ct))
         { work.State = "failed"; work.ErrorCode = "account_deleted"; return; }
+        var userHash = PrivacyRuntime.LookupHash(message.Phone, "user.phone");
+        if (message.RequiresConsent && !await db.Users.AsNoTracking().AnyAsync(x => x.PhoneHash == userHash
+            && x.ConsentAcceptedAt != null && x.OnboardingStep == OnboardingSteps.Completed && x.IsAdultConfirmed != false, ct))
+        { work.State = "failed"; work.ErrorCode = "consent_changed"; return; }
         try
         {
             var result = message.MediaUrl is null ? await texts.SendTextAsync(message.Phone, message.Body, ct)
@@ -137,16 +142,7 @@ public sealed class DurableMessagingWorker(IServiceScopeFactory scopes, IConfigu
             try
             {
                 using var scope = scopes.CreateScope();
-                var db = scope.ServiceProvider.GetRequiredService<LumaDbContext>();
-                var now = DateTimeOffset.UtcNow;
-                var cutoff = now.AddDays(-7);
-                await db.DurableWork.Where(x => x.CreatedAt < cutoff && x.State != "running").ExecuteDeleteAsync(ct);
-                var historyCutoff = now.AddDays(-30);
-                await db.AssistantToolExecutions.Where(x => x.CreatedAt < historyCutoff).ExecuteDeleteAsync(ct);
-                await db.AssistantTurns.Where(x => x.CreatedAt < historyCutoff).ExecuteDeleteAsync(ct);
-                await db.ConversationCheckpoints.Where(x => x.PendingExpiresAt < now)
-                    .ExecuteUpdateAsync(setters => setters.SetProperty(x => x.PendingJson, "")
-                        .SetProperty(x => x.PendingExpiresAt, (DateTimeOffset?)null).SetProperty(x => x.Version, x => x.Version + 1), ct);
+                await scope.ServiceProvider.GetRequiredService<MessagingMaintenance>().RunAsync(ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (Exception ex) { logger.LogWarning("Messaging maintenance unavailable ({ErrorType})", ex.GetType().Name); }

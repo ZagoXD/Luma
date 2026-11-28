@@ -5,6 +5,17 @@ namespace Luma.Tests;
 
 public sealed class ToolDispatchTests
 {
+    [Theory]
+    [InlineData("yes")]
+    [InlineData("no")]
+    [InlineData("unknown")]
+    [InlineData("prefer_not_say")]
+    public void Explicit_protection_preserves_the_schema_enum_including_unknown_and_non_disclosure(string protection)
+    {
+        Assert.Null(LumaToolCatalog.Validate("record_sexual_activity", JsonSerializer.SerializeToElement(new { date = "2026-11-28", @protected = protection })));
+        Assert.NotNull(LumaToolCatalog.Validate("record_sexual_activity", JsonSerializer.SerializeToElement(new { date = "2026-11-28", @protected = true })));
+    }
+
     [Fact]
     public async Task Dispatcher_rejects_unknown_tools_and_identity_injection_before_execution()
     {

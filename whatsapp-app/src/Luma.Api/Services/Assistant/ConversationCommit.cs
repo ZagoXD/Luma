@@ -19,6 +19,7 @@ public sealed class ConversationCommit(LumaDbContext db, LumaUser user, long exp
         {
             _transaction = await db.Database.BeginTransactionAsync(ct);
             await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtext({user.PhoneHash}))", ct);
+            await db.Database.ExecuteSqlInterpolatedAsync($"SELECT 1 FROM users WHERE \"Id\" = {user.Id} FOR UPDATE", ct);
         }
         var current = await db.ConversationCheckpoints.AsNoTracking().SingleOrDefaultAsync(x => x.UserId == user.Id, ct);
         var activeUser = await db.Users.AsNoTracking().AnyAsync(x => x.Id == user.Id && x.PhoneHash == user.PhoneHash, ct);

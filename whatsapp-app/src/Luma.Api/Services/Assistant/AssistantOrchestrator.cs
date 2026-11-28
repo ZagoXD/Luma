@@ -44,13 +44,15 @@ public sealed class OpenAiAssistantModel(HttpClient http, IOptions<OpenAiOptions
         if (!response.IsSuccessStatusCode)
             throw new HttpRequestException("OpenAI Responses HTTP " + (int)response.StatusCode);
         using var json = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
+        ValidateResponse(json.RootElement);
         if (json.RootElement.TryGetProperty("usage", out var usage))
         {
             logger.LogInformation("Assistant token usage input={Input} output={Output}",
                 usage.GetProperty("input_tokens").GetInt32(), usage.GetProperty("output_tokens").GetInt32());
             var inputTokens = usage.GetProperty("input_tokens").GetInt32();
             var outputTokens = usage.GetProperty("output_tokens").GetInt32();
-            var cached = usage.TryGetProperty("input_tokens_details", out var details) && details.TryGetProperty("cached_tokens", out var cache) ? cache.GetInt32() : 0;
+            var cached = usage.TryGetProperty("input_tokens_details", out var details) && details.ValueKind == JsonValueKind.Object
+                && details.TryGetProperty("cached_tokens", out var cache) ? cache.GetInt32() : 0;
             // Reference tariff, not the provider invoice; unknown models deliberately have no monetary estimate.
             decimal? cost = config.Model == "gpt-5.4-mini" ? ((inputTokens - cached) * .75m + cached * .075m + outputTokens * 4.5m) / 1_000_000m : null;
             if (ledger is not null) await ledger.CompleteCallAsync(usageCall, inputTokens, cached, outputTokens, cost, ct);
@@ -63,6 +65,35 @@ public sealed class OpenAiAssistantModel(HttpClient http, IOptions<OpenAiOptions
             .Where(item => item.GetProperty("type").GetString() == "output_text")
             .Select(item => item.GetProperty("text").GetString()));
         return new(text, output);
+    }
+
+    private static void ValidateResponse(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("status", out var status)
+            || status.ValueKind != JsonValueKind.String || status.GetString() != "completed"
+            || !root.TryGetProperty("output", out var output) || output.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("Incomplete provider response.");
+        foreach (var item in output.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("type", out var type) || type.ValueKind != JsonValueKind.String)
+                throw new InvalidDataException("Invalid provider output.");
+            if (type.GetString() != "message") continue;
+            if (!item.TryGetProperty("content", out var content) || content.ValueKind != JsonValueKind.Array)
+                throw new InvalidDataException("Invalid provider message.");
+            foreach (var part in content.EnumerateArray())
+                if (part.ValueKind != JsonValueKind.Object || !part.TryGetProperty("type", out var partType) || partType.ValueKind != JsonValueKind.String
+                    || partType.GetString() == "output_text" && (!part.TryGetProperty("text", out var text) || text.ValueKind != JsonValueKind.String))
+                    throw new InvalidDataException("Invalid provider text.");
+        }
+        if (!root.TryGetProperty("usage", out var usage)) return;
+        if (usage.ValueKind != JsonValueKind.Object) throw new InvalidDataException("Invalid provider usage.");
+        foreach (var field in new[] { "input_tokens", "output_tokens" })
+            if (!usage.TryGetProperty(field, out var count) || count.ValueKind != JsonValueKind.Number || !count.TryGetInt32(out var number) || number < 0)
+                throw new InvalidDataException("Invalid provider token count.");
+        if (usage.TryGetProperty("input_tokens_details", out var details) && details.ValueKind == JsonValueKind.Object
+            && details.TryGetProperty("cached_tokens", out var cached)
+            && (cached.ValueKind != JsonValueKind.Number || !cached.TryGetInt32(out var value) || value < 0 || value > usage.GetProperty("input_tokens").GetInt32()))
+            throw new InvalidDataException("Invalid cached token count.");
     }
 }
 
@@ -118,10 +149,13 @@ public sealed class AssistantOrchestrator(IAssistantModel model, IOptions<Assist
                 logger.LogInformation("Assistant tool {Tool} completed with success={Success}", name, outcome.Success);
                 return outcome;
             });
-            var tools = AssistantToolSelection.ForContext(turn.Context, session.Tools);
+            var tools = AssistantToolSelection.ForMessage(turn.UserMessage, AssistantToolSelection.ForContext(turn.Context, session.Tools));
             for (var iteration = 0; iteration < Math.Clamp(options.Value.MaxModelTurns, 1, 4); iteration++)
             {
                 var result = await model.CompleteAsync(input, tools, outcomes.Count == 0, linked.Token);
+                if (result.Output.Any(item => item.ValueKind != JsonValueKind.Object
+                    || !item.TryGetProperty("type", out var type) || type.ValueKind != JsonValueKind.String))
+                    throw new InvalidDataException("Invalid model output envelope.");
                 input.AddRange(result.Output.Cast<object>());
                 var toolCalls = result.Output.Where(item => item.GetProperty("type").GetString() == "function_call").ToArray();
                 if (toolCalls.Length == 0)
@@ -134,6 +168,10 @@ public sealed class AssistantOrchestrator(IAssistantModel model, IOptions<Assist
                 var planned = new List<(string Name,JsonElement Arguments,string CallId)>();
                 foreach (var call in toolCalls)
                 {
+                    foreach (var field in new[] { "name", "arguments", "call_id" })
+                        if (!call.TryGetProperty(field, out var value) || value.ValueKind != JsonValueKind.String
+                            || string.IsNullOrWhiteSpace(value.GetString()))
+                            throw new InvalidDataException("Incomplete model tool call.");
                     var name = call.GetProperty("name").GetString()!;
                     using var arguments = JsonDocument.Parse(call.GetProperty("arguments").GetString()!);
                     if (tools.All(tool => tool.Name != name)) return new("Essa operação não está disponível nesta etapa. Vamos continuar seu cadastro ou esclarecer o pedido.", null, writes > 0);
@@ -193,6 +231,8 @@ public sealed class AssistantOrchestrator(IAssistantModel model, IOptions<Assist
         }).Trim();
         var sources = outcomes.SelectMany(outcome => outcome.Sources ?? [])
             .Where(source => cited.Contains(source.Id))
+            .Where(source => Uri.TryCreate(source.Url, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps
+                && string.IsNullOrEmpty(uri.UserInfo))
             .DistinctBy(source => new Uri(source.Url).GetLeftPart(UriPartial.Path)).Take(3).ToArray();
         text = System.Text.RegularExpressions.Regex.Replace(text, @"(?ims)^\s*\*{0,2}Fontes?\*{0,2}\s*:.*\z", "").TrimEnd();
         var urls = new List<string>();

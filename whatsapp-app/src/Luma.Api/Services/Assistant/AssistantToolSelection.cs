@@ -5,6 +5,19 @@ namespace Luma.Api.Services.Assistant;
 
 public static class AssistantToolSelection
 {
+    public static IReadOnlyList<Tool> ForMessage(string message, IReadOnlyList<Tool> tools)
+    {
+        var text = MessageText.Normalize(message).Trim();
+        var informational = System.Text.RegularExpressions.Regex.IsMatch(text,
+            @"^(como funciona|como sao|o que e\b|o que significa|me explique|explique\b|qual e a diferenca)");
+        var asksForAction = ExplicitRecordIntents.Detect(message).Count > 0
+            || System.Text.RegularExpressions.Regex.IsMatch(text,
+                @"\b(registre|registrar|marque|marcar|anote|anotar|salve|salvar|ative|ativar|desative|desativar|altere|alterar|atualize|atualizar|corrija|corrigir|cancele|cancelar)\b");
+        return informational && !asksForAction
+            ? tools.Where(x => !AssistantToolDispatcher.IsWrite(x.Name) || x.Name == "ask_clarification").ToArray()
+            : tools;
+    }
+
     public static IReadOnlyList<Tool> ForContext(string context, IReadOnlyList<Tool> tools)
     {
         try

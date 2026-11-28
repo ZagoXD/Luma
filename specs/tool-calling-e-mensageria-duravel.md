@@ -144,3 +144,44 @@ incerta e preservação de comandos determinísticos, autorização, RAG e lotes
 Não se confundem esses testes com medição da compreensão de um modelo real:
 avaliação linguística paga e confirmação real da entrega ficam para uma validação
 controlada após revisão. Não houve deploy nem ativação da AWS nesta entrega.
+
+## Ampliação dos testes de jornada e falhas
+
+O PR inclui cenários executáveis adicionais, sem chamadas pagas. Os scripts do
+modelo são oráculos de execução, não simulações de precisão linguística:
+
+| Arquivo de testes | Cobertura principal |
+| --- | --- |
+| ConversationJourneyTests | Cadastro completo, respostas numéricas, correções, meia-noite, expiração, memória limitada e isolada, cotas e autorização revogada |
+| DurableFailureScenarios | Falha durante transcrição, retentativas, leases, prazo de atendimento, consentimento no envio e resultados incertos |
+| PostgresMessagingResilienceTests | Claims concorrentes, fencing do lease, lotes atômicos, replay, ordem e transições de cadastro persistidas |
+| UsageBoundaryScenarios | Últimos segundos de áudio, limites concorrentes reais, virada mensal no fuso e mudança de plano sem zerar consumo |
+| AssistantFaultMatrixTests | Chamadas malformadas, argumentos de outra identidade, loops, orçamento de ferramentas, referências inválidas e instruções em conteúdo recuperado |
+| ProviderResponseMatrixTests | Respostas HTTP de erro, envelopes incompletos, contagens inválidas e mensagens malformadas do provedor |
+| ImageLifecycleScenarios | Perda de consentimento, idade, plano, telefone ou conta antes e durante a geração |
+| MessagingPrivacyScenarios | AES-GCM verificado diretamente no PostgreSQL, roundtrip e expurgo sem apagar registros clínicos |
+| NotificationProcessorTests | Datas locais em São Paulo, Manaus, Rio Branco e Noronha, fuso UTC+14 e hora repetida por horário de verão sem duplicar lembrete |
+
+Falhas encontradas e corrigidas com esses testes:
+
+- O início da transcrição agora fica no payload protegido do trabalho, separado de
+  ErrorCode. Retry e recuperação de lease não podem apagar essa evidência e cobrar
+  outra transcrição automaticamente.
+- Ferramentas pessoais e a conclusão da resposta revalidam o estado atual; não
+  dependem apenas do snapshot anterior à chamada da LLM. Escritas bloqueiam a linha
+  da usuária durante a transação curta. Comparações de consentimento respeitam a
+  precisão de microssegundos do PostgreSQL.
+- A transição legítima para bloqueio de menor de idade é confirmada no banco, não
+  confundida com uma revogação concorrente. Mensagens posteriores não alimentam o
+  histórico de saúde dessa conta bloqueada.
+- Imagens revalidam também consentimento, cadastro e idade antes/depois da geração;
+  respostas pessoais na outbox revalidam consentimento antes do envio.
+- Envelopes e chamadas incompletos retornam falha controlada. Referências exibidas
+  precisam de URL HTTPS absoluta, sem credenciais embutidas.
+- Perguntas reconhecidas como estritamente informativas recebem catálogo sem
+  ferramentas de escrita clínica. Pedidos mistos com ações explícitas continuam
+  suportados. Essa restrição conservadora não constitui prova geral contra prompt
+  injection nem substitui autorização e revisão das fontes.
+
+Cada fixture PostgreSQL nova usa schema próprio e libera o pool correspondente,
+evitando dependência da ordem dos testes e acumulação de conexões no CI.
